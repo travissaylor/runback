@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <title>Runback</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <div id="app">
+    <canvas id="field" aria-label="Football field"></canvas>
+
+    <div id="hud" hidden>
+      <div class="hud-top">
+        <div class="hud-block hud-stage">
+          <span id="hud-stage-num" class="hud-value">Stage 1</span>
+          <span id="hud-opponent" class="hud-label">vs Ironwood Badgers</span>
+        </div>
+        <div class="hud-block hud-yard">
+          <span class="hud-label">Ball on</span>
+          <span id="hud-yard" class="hud-value">OWN 6</span>
+        </div>
+        <div class="hud-block hud-score">
+          <span class="hud-label">Score</span>
+          <span id="hud-score" class="hud-value">0</span>
+        </div>
+        <div class="hud-block hud-poss">
+          <span class="hud-label">Possessions</span>
+          <span id="hud-possessions" class="pips"></span>
+        </div>
+        <div class="hud-buttons">
+          <button id="btn-mute" class="icon-btn" type="button" aria-label="Toggle sound" aria-pressed="false">Sound</button>
+          <button id="btn-pause" class="icon-btn" type="button" aria-label="Pause">Pause</button>
+        </div>
+      </div>
+
+      <div id="hud-banner" hidden>
+        <div id="banner-title"></div>
+        <div id="banner-sub"></div>
+      </div>
+      <div id="hud-toasts" aria-live="polite"></div>
+
+      <div class="hud-bottom">
+        <div id="stamina" class="meter">
+          <span class="hud-label">Sprint</span>
+          <div class="meter-track"><div id="stamina-fill" class="meter-fill"></div></div>
+        </div>
+        <div id="moves">
+          <button class="move" type="button" data-move="juke"><kbd>J</kbd><span class="move-name">Juke</span></button>
+          <button class="move" type="button" data-move="spin"><kbd>K</kbd><span class="move-name">Spin</span></button>
+          <button class="move" type="button" data-move="hurdle"><kbd>L</kbd><span class="move-name">Hurdle</span></button>
+        </div>
+      </div>
+
+      <div id="touch-stick" hidden><div id="touch-knob"></div></div>
+      <button id="touch-sprint" class="touch-only" type="button">Sprint</button>
+    </div>
+
+    <section id="screen-title" class="screen">
+      <div class="panel">
+        <h1 class="logo">Runback</h1>
+        <p class="tagline">Catch the kick. Find a lane. Take it all the way.</p>
+        <div class="menu">
+          <button id="btn-play" class="btn primary" type="button">Play</button>
+          <button id="btn-stages" class="btn" type="button">Stage select</button>
+          <button id="btn-howto" class="btn" type="button">How to play</button>
+        </div>
+        <p id="title-best" class="fine"></p>
+      </div>
+    </section>
+
+    <section id="screen-stages" class="screen" hidden>
+      <div class="panel wide">
+        <h2>Stage select</h2>
+        <div id="stage-list"></div>
+        <div class="menu row"><button class="btn" type="button" data-nav="title">Back</button></div>
+      </div>
+    </section>
+
+    <section id="screen-howto" class="screen" hidden>
+      <div class="panel">
+        <h2>How to play</h2>
+        <ol class="howto">
+          <li>Run to the ring and be inside it when the kick comes down.</li>
+          <li>Carry the ball to the far end zone. Your blockers will pick off tacklers for you.</li>
+          <li>A tackler dives when they get close. Cut hard or use a move to make them miss.</li>
+          <li>Stay inside the sidelines. Stepping out ends the return.</li>
+        </ol>
+        <dl class="keys">
+          <div><dt><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> or arrows</dt><dd>Move</dd></div>
+          <div><dt><kbd>Shift</kbd> or <kbd>Space</kbd></dt><dd>Sprint while you have stamina</dd></div>
+          <div><dt><kbd>J</kbd> or <kbd>Z</kbd></dt><dd>Juke: a quick sidestep (stage 2)</dd></div>
+          <div><dt><kbd>K</kbd> or <kbd>X</kbd></dt><dd>Spin: break one tackle (stage 5)</dd></div>
+          <div><dt><kbd>L</kbd> or <kbd>C</kbd></dt><dd>Hurdle: leap forward (stage 9)</dd></div>
+          <div><dt><kbd>P</kbd> or <kbd>Esc</kbd></dt><dd>Pause</dd></div>
+          <div><dt><kbd>M</kbd></dt><dd>Sound on or off</dd></div>
+        </dl>
+        <p class="fine">On a touch screen, drag on the left side to run and tap the buttons on the right.</p>
+        <div class="menu row"><button class="btn" type="button" data-nav="title">Back</button></div>
+      </div>
+    </section>
+
+    <section id="overlay-pause" class="screen overlay" hidden>
+      <div class="panel">
+        <h2>Paused</h2>
+        <div class="menu">
+          <button id="btn-resume" class="btn primary" type="button">Resume</button>
+          <button id="btn-restart" class="btn" type="button">Restart stage</button>
+          <button id="btn-quit" class="btn" type="button">Quit to menu</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="overlay-result" class="screen overlay" hidden>
+      <div class="panel">
+        <p id="result-kicker" class="kicker"></p>
+        <h2 id="result-title"></h2>
+        <p id="result-sub"></p>
+        <div id="result-stars" class="stars" aria-hidden="true"></div>
+        <ul id="result-bonuses" class="bonuses"></ul>
+        <p class="total"><span>Run score</span> <strong id="result-score">0</strong></p>
+        <div class="menu row">
+          <button id="btn-result-next" class="btn primary" type="button">Next</button>
+          <button id="btn-result-menu" class="btn" type="button">Menu</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script src="js/config.js"></script>
+  <script src="js/sim.js"></script>
+  <script src="js/input.js"></script>
+  <script src="js/audio.js"></script>
+  <script src="js/render.js"></script>
+  <script src="js/main.js"></script>
+</body>
+</html>
