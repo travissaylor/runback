@@ -29,8 +29,8 @@
           <span id="hud-possessions" class="pips"></span>
         </div>
         <div class="hud-buttons">
-          <button id="btn-mute" class="icon-btn" type="button" aria-label="Toggle sound" aria-pressed="false">Sound</button>
-          <button id="btn-pause" class="icon-btn" type="button" aria-label="Pause">Pause</button>
+          <button id="btn-mute" class="icon-btn" type="button" aria-label="Toggle sound" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M2 9h4l6-5v16l-6-5H2Z"/><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path class="waves" d="M15 8q4 4 0 8m3-11q7 7 0 14"/><path class="mute" d="m16 9 6 6m0-6-6 6"/></g></svg></button>
+          <button id="btn-pause" class="icon-btn" type="button" aria-label="Pause"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M5 4h5v16H5zm9 0h5v16h-5z"/></svg></button>
         </div>
       </div>
 
@@ -42,7 +42,7 @@
 
       <div class="hud-bottom">
         <div id="stamina" class="meter">
-          <span class="hud-label">Sprint</span>
+          <span class="hud-label">Sprint <kbd>Shift</kbd></span>
           <div class="meter-track"><div id="stamina-fill" class="meter-fill"></div></div>
         </div>
         <div id="moves">
@@ -57,13 +57,28 @@
     </div>
 
     <section id="screen-title" class="screen">
+      <canvas id="poster" aria-hidden="true"></canvas>
       <div class="panel">
-        <h1 class="logo">Runback</h1>
+        <div class="eyebrow">Kick return football</div>
+        <h1 class="logo" aria-label="Runback">
+          <svg aria-hidden="true" viewBox="0 0 535 118" fill="currentColor" fill-rule="evenodd">
+            <g transform="translate(21 3) skewX(-11)">
+              <path d="M0 100V0H53L65 12V48L52 59L66 100H40L29 63H25V100ZM25 20V43H40V20Z
+                M71 0H96V78H112V0H137V87L124 100H84L71 87Z
+                M144 100V0H169L188 48V0H211V100H187L167 51V100Z"/>
+              <path fill="var(--gold)" d="M219 100V0H272L284 12V40L274 49L285 58V88L273 100ZM244 20V39H259V20ZM244 59V80H260V59Z
+                M289 100L307 0H348L365 100H339L337 83H316L314 100ZM319 63H334L327 16Z
+                M435 40H410V21H394V79H410V60H435V87L422 100H382L369 87V13L382 0H422L435 13Z
+                M442 0H467V39L484 0H511L488 47L511 100H483L467 56V100H442Z"/>
+              <path fill="var(--gold)" d="M0 107H508L0 115Z"/>
+            </g>
+          </svg>
+        </h1>
         <p class="tagline">Catch the kick. Find a lane. Take it all the way.</p>
         <div class="menu">
           <button id="btn-play" class="btn primary" type="button">Play</button>
-          <button id="btn-stages" class="btn" type="button">Stage select</button>
-          <button id="btn-howto" class="btn" type="button">How to play</button>
+          <button id="btn-stages" class="btn" type="button"><svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M1 1h8v8H1zm10 0h8v8h-8zM1 11h8v8H1zm10 0h8v8h-8z"/></svg>Stage select</button>
+          <button id="btn-howto" class="btn" type="button"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="10" cy="10" r="9"/><path d="M7 7a3 3 0 1 1 5 2.2Q10 10.5 10 12m0 1.5v2"/></svg>How to play</button>
         </div>
         <p id="title-best" class="fine"></p>
       </div>
