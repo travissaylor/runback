@@ -111,16 +111,26 @@
     }
 
     // Return team: a front line and a back wedge.
-    const nb = stage.blockers, front = Math.ceil(nb * 0.55);
-    for (let i = 0; i < nb; i++) {
-      const isFront = i < front, count = isFront ? front : nb - front, j = isFront ? i : i - front;
-      const fx = (W / 2) + ((count === 1 ? 0 : j / (count - 1) - 0.5) * (isFront ? W - 14 : W - 26));
-      const b = agent('b' + i, fx, isFront ? 50 : 30, T.blocker.radius);
-      b.number = 60 + i; b.target = null; b.engageCd = 0; b.stunDur = 0;
-      b.slotX = (i - (nb - 1) / 2) * 3.4;
-      b.slotY = Math.abs(i - (nb - 1) / 2) * -0.7 + (isFront ? 3 : 0);
-      s.blockers.push(b);
-    }
+    // Return team: a front line ten yards off the ball, a middle row, and a two-man wedge in front
+    // of the returner once the unit is big enough.
+    const nb = stage.blockers, front = Math.min(5, Math.ceil(nb * 0.5)), wedge = nb >= 7 ? 2 : 0;
+    const rows = [
+      { n: front, y: 50, span: W - 14, lead: 4 },
+      { n: nb - front - wedge, y: 33, span: W - 24, lead: 1.5 },
+      { n: wedge, y: 17, span: 9, lead: 0 }
+    ];
+    let bi = 0;
+    rows.forEach(function (row) {
+      for (let j = 0; j < row.n; j++) {
+        const fx = W / 2 + (row.n === 1 ? 0 : j / (row.n - 1) - 0.5) * row.span;
+        const b = agent('b' + bi, fx, row.y, T.blocker.radius);
+        b.number = 60 + bi; b.target = null; b.engageCd = 0; b.stunDur = 0;
+        b.slotX = (bi - (nb - 1) / 2) * 3.2;
+        b.slotY = Math.abs(bi - (nb - 1) / 2) * -0.6 + row.lead;
+        s.blockers.push(b);
+        bi++;
+      }
+    });
     s.all = [r].concat(s.blockers, s.defenders);
     return s;
   }
@@ -140,16 +150,34 @@
     return NOZONE;
   }
 
-  function approachVel(a, vx, vy, accel, dt) {
-    const ex = vx - a.vx, ey = vy - a.vy, e = Math.hypot(ex, ey), m = accel * dt;
-    if (e <= m) { a.vx = vx; a.vy = vy; } else { a.vx += ex / e * m; a.vy += ey / e * m; }
+  // Momentum model. `grip` (yd/s^2) is how hard a player can brake or cut. Speeding up is slower than
+  // that and tapers off near top speed, and a hard cut bleeds forward speed, so nobody turns on a dime.
+  function approachVel(a, vx, vy, grip, dt, top) {
+    const MV = T.move, sp = Math.hypot(a.vx, a.vy);
+    let ex = vx - a.vx, ey = vy - a.vy;
+    const e = Math.hypot(ex, ey);
+    if (e < 1e-6) return;
+    if (sp < 0.4) {
+      const m = grip * MV.launch * dt;
+      if (e <= m) { a.vx = vx; a.vy = vy; } else { a.vx += ex / e * m; a.vy += ey / e * m; }
+      return;
+    }
+    const hx = a.vx / sp, hy = a.vy / sp;
+    let par = ex * hx + ey * hy;
+    let px = ex - par * hx, py = ey - par * hy;
+    const perp = Math.hypot(px, py), lat = grip * dt;
+    const up = grip * MV.launch * (1 - MV.taper * Math.min(1, sp / (top || 9))) * dt;
+    par = clamp(par, -grip * dt, up);
+    if (perp > lat) { px *= lat / perp; py *= lat / perp; }
+    par -= MV.cutCost * Math.min(perp, lat);
+    a.vx += par * hx + px; a.vy += par * hy + py;
   }
 
-  function steerTo(a, tx, ty, maxSpeed, accel, dt) {
+  function steerTo(a, tx, ty, maxSpeed, grip, dt) {
     const dx = tx - a.x, dy = ty - a.y, d = Math.hypot(dx, dy);
-    if (d < 0.05) { approachVel(a, 0, 0, accel, dt); return; }
-    const sp = Math.min(maxSpeed, d * 5);
-    approachVel(a, dx / d * sp, dy / d * sp, accel, dt);
+    if (d < 0.05) { approachVel(a, 0, 0, grip, dt, maxSpeed); return; }
+    const sp = Math.min(maxSpeed, d * 3);
+    approachVel(a, dx / d * sp, dy / d * sp, grip, dt, maxSpeed);
   }
 
   function integrate(a, dt) {
@@ -268,7 +296,7 @@
           const near = nearestDefender(s, true);
           side = near && near.d.x > r.x ? -1 : 1;
         }
-        r.action = 'juke'; r.actionTime = 0; r.jukeSide = side; r.jukeVy = r.vy * 0.85;
+        r.action = 'juke'; r.actionTime = 0; r.jukeSide = side; r.jukeVy = r.vy * M.juke.carry;
         r.immune = Math.max(r.immune, M.juke.immune);
         s.moves.juke.cooldown = M.juke.cooldown;
         emit(s, 'juke', r, { side: side });
@@ -279,7 +307,7 @@
         emit(s, 'spin', r);
       } else if (inp.hurdle && s.moves.hurdle.unlocked && s.moves.hurdle.cooldown <= 0) {
         const hx = moving ? mx / ml : Math.cos(r.facing), hy = moving ? my / ml : Math.sin(r.facing);
-        const hs = M.hurdle.dist / M.hurdle.dur;
+        const hs = Math.max(r.speed, M.hurdle.dist / M.hurdle.dur);
         r.action = 'hurdle'; r.actionTime = 0; r.vx = hx * hs; r.vy = hy * hs;
         r.immune = Math.max(r.immune, M.hurdle.dur);
         s.moves.hurdle.cooldown = M.hurdle.cooldown;
@@ -323,8 +351,8 @@
     if (steer) {
       const max = (sprinting ? RT.sprint : RT.run) * zone.speed * speedMul;
       const accel = RT.accel * zone.traction * s.stage.traction;
-      if (moving) approachVel(r, mx * max, my * max, accel, dt);
-      else approachVel(r, 0, 0, accel, dt);
+      if (moving) approachVel(r, mx * max, my * max, accel, dt, max);
+      else approachVel(r, 0, 0, accel, dt, max);
     }
     integrate(r, dt);
 
@@ -403,8 +431,9 @@
 
       const ad = Math.hypot(r.x - d.x, r.y - d.y);
       if (ad < tp.lungeRange && d.lungeCd <= 0 && r.z < 0.3) {
-        const ax = r.x + r.vx * 0.16 - d.x, ay = r.y + r.vy * 0.16 - d.y, al = Math.hypot(ax, ay) || 1;
-        d.vx = ax / al * T.lunge.speed; d.vy = ay / al * T.lunge.speed;
+        const ax = r.x + r.vx * T.lunge.aim - d.x, ay = r.y + r.vy * T.lunge.aim - d.y, al = Math.hypot(ax, ay) || 1;
+        const ls = Math.max(T.lunge.speed, d.speed * T.lunge.boost);
+        d.vx = ax / al * ls; d.vy = ay / al * ls;
         d.state = 'lunge'; d.stateTime = 0;
         emit(s, 'lunge', d, { id: d.id });
         integrate(d, dt);
@@ -455,7 +484,7 @@
     b.state = 'block'; b.stateTime = 0; d.state = 'blocked'; d.stateTime = 0;
     b.vx = d.vx = dx * 0.9; b.vy = d.vy = dy * 0.9;
     b.facing = Math.atan2(d.y - b.y, d.x - b.x); d.facing = b.facing + Math.PI;
-    s.blocks.push({ b: b, d: d, t: 0, dur: lerp(1.6, 3.2, s.rand()) * st.blockScale * (d.type === 'heavy' ? 0.5 : 1) });
+    s.blocks.push({ b: b, d: d, t: 0, dur: lerp(2.2, 4.2, s.rand()) * st.blockScale * (d.type === 'heavy' ? 0.5 : 1) });
     emit(s, 'blockStart', { x: (b.x + d.x) / 2, y: (b.y + d.y) / 2 });
   }
 
