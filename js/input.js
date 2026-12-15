@@ -18,8 +18,11 @@
     const zone = document.getElementById('field');
 
     window.addEventListener('keydown', function (e) {
-      if (e.repeat) { if (HELD.indexOf(e.code) >= 0) e.preventDefault(); return; }
+      // Outside a play, leave Space, Enter and the arrows to the focused menu button.
+      const playing = !opts.isPlaying || opts.isPlaying();
+      if (e.repeat) { if (playing && HELD.indexOf(e.code) >= 0) e.preventDefault(); return; }
       if (opts.onKey && opts.onKey(e)) { e.preventDefault(); return; }
+      if (!playing) return;
       if (HELD.indexOf(e.code) >= 0) { keys.add(e.code); e.preventDefault(); }
       else if (MOVE_KEYS[e.code]) queue(MOVE_KEYS[e.code]);
     });

@@ -342,9 +342,7 @@
       else if (mode === 'stages' || mode === 'howto') setMode('title');
       return true;
     }
-    if (mode === 'play') return false;                    // gameplay keys go to RB.Input
-    // In menus, let Enter/Space reach the focused button; swallow nothing else.
-    return false;
+    return false;                                         // everything else goes to RB.Input or the focused button
   }
 
   function click(id, fn) {
@@ -356,7 +354,7 @@
     RB.Render.init(canvas);
     RB.Render.resize();
     window.addEventListener('resize', function () { RB.Render.resize(); });
-    RB.Input.init({ onKey: onKey, onBlur: function () { if (mode === 'play') setMode('paused'); } });
+    RB.Input.init({ onKey: onKey, isPlaying: function () { return mode === 'play'; }, onBlur: function () { if (mode === 'play') setMode('paused'); } });
     RB.Audio.setMuted(save.muted);
     $('btn-mute').setAttribute('aria-pressed', String(save.muted));
     $('btn-mute').classList.toggle('off', save.muted);
