@@ -522,6 +522,16 @@ kbd {
   #overlay-result .menu { margin-top: 12px; }
   #overlay-result .btn { min-height: 40px; font-size: 17px; }
 }
+/* Leave the upper left clear for the field radar. */
+@media (max-width: 710px) {
+  #hud-banner, #hud-toasts {
+    left: auto;
+    right: var(--side);
+    max-width: calc(100% - 2 * var(--side) - 18vw);
+    transform: none;
+  }
+  #banner-title { font-size: clamp(16px, 4.4vw, 20px); }
+}
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; }
 }
