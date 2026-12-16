@@ -68,6 +68,7 @@
     kick: function () { whistle(false); tone(140, 0.18, { to: 50, gain: 0.5, delay: 0.3 }); noise(0.08, { freq: 2000, gain: 0.2, delay: 0.3 }); },
     catch: function (ev) { noise(0.07, { freq: 1500, gain: 0.3 }); tone(ev.clean ? 660 : 520, 0.12, { type: 'triangle', gain: 0.2 }); },
     scoop: function () { noise(0.07, { freq: 1500, gain: 0.3 }); },
+    alert: function () { tone(196, 0.09, { type: 'triangle', gain: 0.1 }); tone(294, 0.12, { type: 'triangle', gain: 0.1, delay: 0.07 }); },
     bounce: function () { tone(180, 0.1, { to: 90, gain: 0.3 }); },
     juke: function () { noise(0.14, { filter: 'bandpass', freq: 900, to: 2600, gain: 0.25 }); },
     spin: function () { noise(0.4, { filter: 'bandpass', freq: 500, to: 2200, gain: 0.22 }); },

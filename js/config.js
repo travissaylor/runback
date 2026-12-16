@@ -8,6 +8,11 @@
 
   RB.FIELD = { width: 53.33, length: 100, endzone: 10 };
 
+  // How much field the camera shows, in yards upfield and downfield of the returner. The renderer
+  // must hide everything beyond `ahead`: the coverage is laid out in waves that come into view as
+  // the return advances, and reading each wave as it appears is the game.
+  RB.VIEW = { ahead: 26, behind: 7 };
+
   RB.rng = function (seed) {
     let a = seed >>> 0;
     return function () {
@@ -35,7 +40,8 @@
       spin: { unlock: 4, cooldown: 7.0, dur: 0.6, speedMul: 0.85 },
       hurdle: { unlock: 8, cooldown: 6.0, dur: 0.5, dist: 3.6, land: 0.25, landMul: 0.65, height: 1.3 }
     },
-    blocker: { radius: 0.55, speed: 7.6, accel: 15 },
+    // Escorts are quick enough to stay `lead` yards in front of a returner who is running, not sprinting.
+    blocker: { radius: 0.55, speed: 7.6, accel: 15, escortSpeed: 8.5, escortAccel: 22, lead: 7.5 },
     // speed is a fraction of the returner's run speed, before the stage multiplier.
     // accel is grip: how hard the player can brake or cut (yd/s^2).
     defenders: {
@@ -47,6 +53,10 @@
     },
     lunge: { speed: 10, boost: 1.25, dur: 0.32, cooldown: 1.8, reach: 1.3, aim: 0.16 },
     kick: { fromY: 65, looseWindow: 1.5 },
+    // Posted defenders hold until the returner is within `alert` yards (give or take `jitter`), and
+    // shade up to `shade` yards sideways to mirror him while they wait. A posted blocker stands
+    // `gap` yards in front of the man he is marking.
+    cover: { alert: 17, jitter: 2, shade: 3.5, holdSpeed: 0.55, gap: 3.2, escorts: 2 },
     score: { touchdown: 500, perSecondUnderPar: 40, yard: 3, evade: 75, breakTackle: 100, cleanCatch: 50, firstTry: 250 },
     startPossessions: 4,
     maxPossessions: 5
@@ -64,9 +74,10 @@
   ];
 
   const HINTS = {
-    0: 'Get under the kick, then take it all the way.',
+    0: 'Catch the kick, then run behind your blockers.',
     1: 'New move: Juke. Sidestep a diving tackler.',
-    2: 'The kicker hangs back as a last line of defense.',
+    2: 'The kicker waits deep as the last man to beat.',
+    3: 'Tacklers hold their ground until you get close. Read who is unblocked.',
     4: 'New move: Spin. Bounce off one tackle.',
     5: 'Rain game. Puddles slow everyone down.',
     6: 'Speedsters are faster than you but turn wide.',
@@ -81,6 +92,63 @@
   const TIER_WEATHER = ['clear', 'rain', 'wind', 'night', 'snow', null];
   const FINAL_WEATHER = ['rain', 'wind', 'night', 'snow', 'clear'];
   const TRACTION = { clear: 1, rain: 0.85, wind: 1, night: 1, snow: 0.45 };
+
+  // Lay the coverage out in waves. Gunners chase the kick; every other defender holds a post upfield.
+  // About half of each wave has a blocker standing in front of him, always side by side, so one side
+  // of the wave is the lane and the other is trouble.
+  function buildLayout(i, tier, mix, rand) {
+    const W = RB.FIELD.width, total = mix.safety + mix.speedster + mix.heavy + mix.contain + mix.chaser;
+    const gunnerCount = tier >= 2 ? 3 : 2;
+    const pool = { speedster: mix.speedster, heavy: mix.heavy, contain: mix.contain, chaser: mix.chaser };
+    function take(type) { if (pool[type] > 0) { pool[type]--; return type; } return null; }
+
+    const gunners = [];
+    for (let g = 0; g < gunnerCount; g++) {
+      const type = (g === 0 && tier >= 2 && take('speedster')) || take('chaser') || take('contain') || take('speedster') || take('heavy');
+      if (type) gunners.push({ type: type, x: 9 + (W - 18) * (gunnerCount === 1 ? 0.5 : g / (gunnerCount - 1)) });
+    }
+
+    const mid = total - mix.safety - gunners.length;
+    const waveCount = mid <= 0 ? 0 : mid <= 2 ? 1 : mid <= 5 ? 2 : 3;
+    const depths = [[], [54], [41, 68], [38, 56, 74]][waveCount];
+    const shapes = ['line', 'cup', 'point', 'left', 'right', 'stagger'];
+    const waves = [], men = [];
+    let left = mid;
+    for (let w = 0; w < waveCount; w++) {
+      const n = Math.ceil(left / (waveCount - w));
+      left -= n;
+      const shape = shapes[Math.floor(rand() * shapes.length)];
+      const wave = { y: depths[w] + (rand() * 4 - 2), shape: shape, men: [] };
+      const lo = shape === 'right' ? W * 0.38 : 7, hi = shape === 'left' ? W * 0.62 : W - 7;
+      for (let j = 0; j < n; j++) {
+        const f = n === 1 ? 0.25 + rand() * 0.5 : j / (n - 1);
+        const x = lo + (hi - lo) * f + (rand() * 3 - 1.5);
+        const off = Math.abs(f - 0.5) * 2;
+        let dy = 0;
+        if (shape === 'cup') dy = -off * 5;
+        else if (shape === 'point') dy = (off - 1) * 5;
+        else if (shape === 'stagger') dy = j % 2 ? 5 : 0;
+        else if (shape === 'left' || shape === 'right') dy = (rand() * 2 - 1) * 2.5;
+        const man = { type: 'chaser', x: x, y: wave.y + dy, blocked: false, side: 0 };
+        wave.men.push(man); men.push(man);
+      }
+      // Block a run of neighbours, so the cover is on one side of the wave.
+      // Stage 1 covers its whole first wave, as a lesson in running behind blockers.
+      const nb = i === 0 && w === 0 ? n : Math.min(n, tier <= 1 ? Math.ceil(n / 2) : Math.floor(n / 2));
+      const start = Math.floor(rand() * (n - nb + 1));
+      for (let j = start; j < start + nb; j++) {
+        wave.men[j].blocked = true;
+        wave.men[j].side = (rand() * 2 - 1) * 0.8;
+      }
+      waves.push(wave);
+    }
+    // Rangy players outside, heavies in the middle.
+    men.slice().sort(function (a, b) { return Math.abs(b.x - W / 2) - Math.abs(a.x - W / 2); }).forEach(function (man) {
+      man.type = take('contain') || take('speedster') || take('chaser') || take('heavy') || 'chaser';
+    });
+    if (mix.safety) waves.push({ y: 86, shape: 'last', men: [{ type: 'safety', x: W / 2 + (rand() * 2 - 1) * 5, y: 86, blocked: false, side: 0 }] });
+    return { gunners: gunners, waves: waves };
+  }
 
   function buildStages() {
     const W = RB.FIELD.width;
@@ -115,6 +183,11 @@
       const windDir = rand() < 0.5 ? -1 : 1;
       const wind = { x: windDir * windMag * 0.9, y: (rand() * 2 - 1) * windMag * 0.4 };
 
+      const layout = buildLayout(i, tier, mix, rand);
+      const escorts = RB.TUNE.cover.escorts;
+      let posted = 0;
+      layout.waves.forEach(function (wave) { wave.men.forEach(function (man) { if (man.blocked) posted++; }); });
+
       const team = RB.TEAMS[tier];
       out.push({
         index: i,
@@ -128,14 +201,17 @@
         wind: wind,
         zones: zones,
         defenders: mix,
-        blockers: i === 29 ? 7 : [7, 7, 8, 8, 8, 8][tier],
-        speed: 0.92 + 0.006 * i,
+        layout: layout,
+        blockers: escorts + posted,
+        escorts: escorts,
+        speed: 0.9 + 0.0095 * i,
+        alert: 0.15 * i,
         reactScale: 1 - 0.012 * i,
         blockScale: 1 - 0.012 * i,
         proneScale: 1 - 0.008 * i,
         pancake: 0.28 - 0.006 * i,
         kick: { hang: [4.0 - 0.012 * i, 4.4 - 0.012 * i], spread: Math.min(0.9, 0.2 + 0.024 * i), depth: [1, 11] },
-        par: 15
+        par: 16
       });
     }
     return out;

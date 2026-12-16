@@ -13,11 +13,14 @@
  *                      hasBall, stamina (0..1), exhausted, immune }
  *                    state: 'idle' | 'run' | 'sprint' | 'juke' | 'spin' | 'hurdle' | 'land' | 'tackled' | 'celebrate'
  *                    z is height off the ground (only non-zero during a hurdle)
- *   blockers[]       { id, number, x, y, vx, vy, speed, facing, radius, state, stateTime }
- *                    state: 'run' | 'block' | 'stunned'
- *   defenders[]      { id, number, type, x, y, vx, vy, speed, facing, radius, state, stateTime, proneKind }
+ *   blockers[]       { id, number, x, y, vx, vy, speed, facing, radius, state, stateTime, escort }
+ *                    state: 'run' | 'block' | 'stunned'. escort blockers run ahead of the returner; the
+ *                    rest stand in front of the defender they are marking until that defender breaks.
+ *   defenders[]      { id, number, type, x, y, vx, vy, speed, facing, radius, state, stateTime, proneKind, awake }
  *                    type: 'chaser' | 'contain' | 'speedster' | 'heavy' | 'safety'
  *                    state: 'run' | 'blocked' | 'lunge' | 'prone'; proneKind: 'miss' | 'shed' | 'pancake'
+ *                    awake: false while he holds his post (state 'run', standing or shuffling, facing the
+ *                    returner), true once he has broken on the ball. Gunners are awake from the kick.
  *   kickerId         id of the defender who kicks off
  *   ball             { x, y, z, state, t, spin, hang, landing: { x, y, r, visible } }
  *                    state: 'tee' | 'air' | 'held' | 'loose' | 'dead'; t is flight progress 0..1
@@ -26,7 +29,8 @@
  *   result           null until the play ends, then { type, yardLine, time, bonuses[], total }
  *                    type: 'touchdown' | 'tackled' | 'oob' | 'muff'
  *   events[]         appended during step(); the caller drains it every frame. Each { type, x, y, ... }
- *                    types: kick, catch {clean}, bounce, scoop, juke {side}, spin, hurdle, land, lunge {id},
+ *                    types: kick, catch {clean}, bounce, scoop, alert {id} (a posted defender breaks on
+ *                    the returner), juke {side}, spin, hurdle, land, lunge {id},
  *                    lungeMiss {id}, breakTackle {id}, blockStart, pancake, shed, slip, splash, exhausted,
  *                    tackle {id}, oob, muff, touchdown
  * facing is atan2(vy, vx) in world space, so PI/2 points upfield.
@@ -80,57 +84,50 @@
       s.moves[name] = { unlocked: stageIndex >= T.moves[name].unlock, cooldown: 0, max: T.moves[name].cooldown };
     }
 
-    // Kicking team: one line across the field, widest lanes get the rangiest players.
-    const mix = stage.defenders;
-    const lineCount = mix.contain + mix.speedster + mix.chaser + mix.heavy;
-    const lanes = [];
-    for (let i = 0; i < lineCount; i++) lanes.push(5 + (W - 10) * (lineCount === 1 ? 0.5 : i / (lineCount - 1)));
-    lanes.sort(function (a, b) { return Math.abs(b - W / 2) - Math.abs(a - W / 2); });
-    const order = [];
-    ['contain', 'speedster', 'chaser', 'heavy'].forEach(function (type) {
-      for (let i = 0; i < mix[type]; i++) order.push(type);
-    });
+    // Kicking team. Gunners run down under the kick. Everyone else runs to a post upfield and holds
+    // it until the returner gets close (see stage.layout in config.js).
+    const C = T.cover, lay = stage.layout;
     let num = 40;
-    function addDefender(type, x, y, depth) {
+    function addDefender(type, x, y) {
       const tp = T.defenders[type];
       const d = agent('d' + s.defenders.length, x, y, tp.radius);
-      d.type = type; d.tp = tp; d.number = num++; d.laneX = x; d.coverDepth = depth;
+      d.type = type; d.tp = tp; d.number = num++; d.laneX = x; d.coverDepth = 3 + rand() * 5;
       d.maxSpeed = T.returner.run * tp.speed * stage.speed * (0.97 + 0.06 * rand());
       d.lungeCd = 0; d.proneKind = null; d.proneDur = 0; d.facing = -Math.PI / 2;
+      d.post = null; d.awake = true; d.alert = C.alert + stage.alert + (rand() * 2 - 1) * C.jitter;
       s.defenders.push(d);
       return d;
     }
-    order.forEach(function (type, i) { addDefender(type, lanes[i], T.kick.fromY - 1 + rand() * 0.6, 3 + rand() * 5); });
-    if (mix.safety) {
-      s.kickerId = addDefender('safety', W / 2 - 1.2, T.kick.fromY + 2.5, 30).id;
-    } else {
+    function addBlocker(x, y) {
+      const b = agent('b' + s.blockers.length, x, y, T.blocker.radius);
+      b.number = 60 + s.blockers.length; b.target = null; b.engageCd = 0; b.stunDur = 0;
+      b.escort = false; b.mark = null; b.post = null; b.slotX = 0; b.slotY = 0;
+      s.blockers.push(b);
+      return b;
+    }
+    lay.gunners.forEach(function (g) { addDefender(g.type, g.x, T.kick.fromY - 1 + rand() * 0.6); });
+    lay.waves.forEach(function (wave) {
+      wave.men.forEach(function (man) {
+        const safety = man.type === 'safety';
+        const d = addDefender(man.type, safety ? W / 2 - 1.2 : man.x, safety ? T.kick.fromY + 2.5 : T.kick.fromY - 1 + rand() * 0.6);
+        d.post = { x: man.x, y: man.y }; d.awake = false;
+        if (safety) s.kickerId = d.id;
+        if (man.blocked) {
+          const b = addBlocker(clamp(man.x + man.side, 2, W - 2), man.y - C.gap);
+          b.mark = d; b.post = { x: b.x, y: b.y };
+        }
+      });
+    });
+    if (!s.kickerId) {
       // No dedicated kicker: the most central player kicks.
       let best = s.defenders[0];
       s.defenders.forEach(function (d) { if (Math.abs(d.x - W / 2) < Math.abs(best.x - W / 2)) best = d; });
       s.kickerId = best.id;
     }
-
-    // Return team: a front line and a back wedge.
-    // Return team: a front line ten yards off the ball, a middle row, and a two-man wedge in front
-    // of the returner once the unit is big enough.
-    const nb = stage.blockers, front = Math.min(5, Math.ceil(nb * 0.5)), wedge = nb >= 7 ? 2 : 0;
-    const rows = [
-      { n: front, y: 50, span: W - 14, lead: 4 },
-      { n: nb - front - wedge, y: 33, span: W - 24, lead: 1.5 },
-      { n: wedge, y: 17, span: 9, lead: 0 }
-    ];
-    let bi = 0;
-    rows.forEach(function (row) {
-      for (let j = 0; j < row.n; j++) {
-        const fx = W / 2 + (row.n === 1 ? 0 : j / (row.n - 1) - 0.5) * row.span;
-        const b = agent('b' + bi, fx, row.y, T.blocker.radius);
-        b.number = 60 + bi; b.target = null; b.engageCd = 0; b.stunDur = 0;
-        b.slotX = (bi - (nb - 1) / 2) * 3.2;
-        b.slotY = Math.abs(bi - (nb - 1) / 2) * -0.6 + row.lead;
-        s.blockers.push(b);
-        bi++;
-      }
-    });
+    for (let j = 0; j < stage.escorts; j++) {
+      const b = addBlocker(W / 2 + (j - (stage.escorts - 1) / 2) * 3.4, 15);
+      b.escort = true; b.slotX = b.x - W / 2;
+    }
     s.all = [r].concat(s.blockers, s.defenders);
     return s;
   }
@@ -409,11 +406,23 @@
     if (s.phase === 'ready') {
       if (d.id === s.kickerId) { tx = s.ball.x; ty = s.ball.y + 0.6; maxSp *= 0.5; } else go = false;
     } else if (s.phase === 'kick') {
-      if (s.ball.state === 'loose') { tx = s.ball.x; ty = s.ball.y; }
+      if (s.ball.state === 'loose' && d.awake) { tx = s.ball.x; ty = s.ball.y; }
+      else if (!d.awake) { tx = d.post.x; ty = d.post.y; }
       else {
         tx = lerp(d.laneX, s.ball.landing.x, 0.35);
         ty = s.ball.landing.y + d.coverDepth;
         maxSp *= 0.93;
+      }
+    } else if (s.phase === 'run' && !d.awake) {
+      // Hold the post, mirroring the returner a little, until he is close or has got past.
+      const ad = Math.hypot(r.x - d.x, r.y - d.y);
+      if (ad < d.alert || r.y > d.y - 5) {
+        d.awake = true;
+        emit(s, 'alert', d, { id: d.id });
+      } else {
+        tx = clamp(d.post.x + clamp((r.x - d.post.x) * 0.35, -T.cover.shade, T.cover.shade), 1, W - 1);
+        ty = d.post.y;
+        maxSp *= Math.hypot(d.post.x - d.x, d.post.y - d.y) > 6 ? 1 : T.cover.holdSpeed;
       }
     } else if (s.phase === 'run') {
       const p = perceived(s, tp.react * st.reactScale);
@@ -445,6 +454,7 @@
     const accel = tp.accel * zone.traction * st.traction;
     if (go) steerTo(d, tx, ty, maxSp, accel, dt); else approachVel(d, 0, 0, accel, dt);
     integrate(d, dt);
+    if (!d.awake && d.speed <= 0.6 && s.phase !== 'ready') d.facing = Math.atan2(r.y - d.y, r.x - d.x);
   }
 
   // ---------------------------------------------------------------- blockers
@@ -453,13 +463,17 @@
 
   function assignBlocks(s) {
     const a = anchorOf(s), threats = [], free = [];
+    const marked = {};
+    s.blockers.forEach(function (b) {
+      if (b.mark) marked[b.mark.id] = true;
+      else if (b.state === 'run') { b.target = null; free.push(b); }
+    });
     s.defenders.forEach(function (d) {
-      if (d.state !== 'run' || d.y < a.y - 4) return;
+      if (d.state !== 'run' || !d.awake || marked[d.id] || d.y < a.y - 4) return;
       const dist = Math.hypot(d.x - a.x, d.y - a.y);
       if (dist < 32) threats.push({ d: d, dist: dist });
     });
     threats.sort(function (p, q) { return p.dist - q.dist; });
-    s.blockers.forEach(function (b) { if (b.state === 'run') { b.target = null; free.push(b); } });
     threats.forEach(function (t) {
       let best = null, bd = 18;
       free.forEach(function (b) {
@@ -518,10 +532,18 @@
       if (b.stateTime >= b.stunDur) { b.state = 'run'; b.stateTime = 0; }
       return;
     }
-    const zone = zoneAt(s, b.x, b.y), accel = B.accel * zone.traction * s.stage.traction;
-    const tgt = b.target && b.target.state === 'run' ? b.target : null;
+    const zone = zoneAt(s, b.x, b.y), accel = (b.escort ? B.escortAccel : B.accel) * zone.traction * s.stage.traction;
+    // A posted blocker keeps his mark until that man is dealt with or the play has gone by. After
+    // that he trails the returner like any other free blocker.
+    if (b.mark && (b.mark.state !== 'run' || (s.phase === 'run' && r.y > b.y + 5))) {
+      b.mark = null; b.slotX = clamp(b.x - r.x, -9, 9); b.slotY = -3;
+    }
+    const tgt = b.mark ? (b.mark.awake ? b.mark : null) : b.target && b.target.state === 'run' ? b.target : null;
     if (!live(s) || s.phase === 'ready') {
       approachVel(b, 0, 0, accel, dt);
+    } else if (b.mark && !tgt) {
+      steerTo(b, b.post.x, b.post.y, B.speed * 0.5, accel, dt);
+      if (b.speed <= 0.6) b.facing = Math.atan2(b.mark.y - b.y, b.mark.x - b.x);
     } else {
       let tx, ty;
       if (tgt) {
@@ -530,15 +552,16 @@
         tx = tgt.x + tgt.vx * 0.2 + dx / dl * 0.7;
         ty = tgt.y + tgt.vy * 0.2 + dy / dl * 0.7;
       } else if (s.phase === 'run') {
-        tx = r.x + b.slotX; ty = r.y + 5 + b.slotY;
+        // Escorts hold a spot a few yards in front of the returner; everyone else trails the play.
+        tx = r.x + b.slotX + (b.escort ? r.vx * 0.3 : 0); ty = r.y + (b.escort ? B.lead : 5) + b.slotY;
       } else {
-        tx = s.ball.landing.x + b.slotX * 1.5; ty = s.ball.landing.y + 11 + b.slotY * 1.5;
+        tx = s.ball.landing.x + b.slotX; ty = s.ball.landing.y + B.lead + 2 + b.slotY;
       }
-      steerTo(b, clamp(tx, 1, W - 1), ty, B.speed * zone.speed, accel, dt);
+      steerTo(b, clamp(tx, 1, W - 1), ty, (b.escort ? B.escortSpeed : B.speed) * zone.speed, accel, dt);
       if (b.engageCd <= 0) {
         for (let i = 0; i < s.defenders.length; i++) {
           const d = s.defenders[i];
-          if (d.state === 'run' && Math.hypot(d.x - b.x, d.y - b.y) < b.radius + d.radius + 0.3) {
+          if (d.state === 'run' && d.awake && Math.hypot(d.x - b.x, d.y - b.y) < b.radius + d.radius + 0.3) {
             startBlock(s, b, d);
             break;
           }
@@ -659,24 +682,38 @@
       return inp;
     }
     if (s.phase !== 'run') return inp;
-    let fx = 0, fy = 1, close = Infinity, closest = null;
+    // Try a fan of headings and take the one that makes ground without running into anybody: free
+    // defenders are projected closing on the returner, waiting ones as slowly drifting.
+    const threats = [];
+    let close = Infinity, closest = null;
     for (let i = 0; i < s.defenders.length; i++) {
       const d = s.defenders[i];
       if (d.state !== 'run' && d.state !== 'lunge') continue;
-      const dx = r.x - d.x, dy = r.y - d.y, dist = Math.hypot(dx, dy) || 0.01;
+      const dist = Math.hypot(r.x - d.x, r.y - d.y);
       if (dist < close) { close = dist; closest = d; }
-      if (dist < 16 && d.y > r.y - 3) {
-        const w = 22 / (dist * dist);
-        fx += dx / dist * w * 1.7; fy += dy / dist * w * 0.4;
-      }
+      if (dist < 30) threats.push(d);
     }
-    fx += 14 / Math.pow(r.x + 0.5, 2) - 14 / Math.pow(W - r.x + 0.5, 2);
-    if (r.x < 2.5) fx = Math.max(fx, 1.2);
-    if (r.x > W - 2.5) fx = Math.min(fx, -1.2);
-    fy = Math.max(fy, 0.15);
-    const fl = Math.hypot(fx, fy) || 1;
-    inp.mx = fx / fl; inp.my = fy / fl;
-    inp.sprint = close < 14 || r.y > 70;
+    const sp = Math.max(r.speed, 7), cur = Math.atan2(r.vx, r.vy);
+    let best = 0, bestCost = Infinity;
+    for (let k = -6; k <= 6; k++) {
+      const th = k * 0.2, hx = Math.sin(th), hy = Math.cos(th);
+      let cost = -hy * 9 + Math.abs(th - (r.speed > 2 ? cur : 0)) * 0.8;
+      for (let t = 0.25; t <= 1.5; t += 0.25) {
+        const px = r.x + hx * sp * t, py = r.y + hy * sp * t;
+        const edge = Math.min(px, W - px);
+        if (edge < 5) cost += (edge < 2 ? 400 : (5 - edge) * 12) / t;
+        for (let i = 0; i < threats.length; i++) {
+          const d = threats[i];
+          const gap = Math.hypot(px - d.x, py - d.y) - d.maxSpeed * t * (d.awake ? 0.85 : 0.3) - d.radius - r.radius;
+          if (gap < 2.5) cost += (2.5 - gap) * (2.5 - gap) * 4 / (0.5 + t);
+        }
+      }
+      if (cost < bestCost) { bestCost = cost; best = th; }
+    }
+    inp.mx = Math.sin(best); inp.my = Math.cos(best);
+    if (r.x < 4) inp.mx = Math.max(inp.mx, 0.5);
+    if (r.x > W - 4) inp.mx = Math.min(inp.mx, -0.5);
+    inp.sprint = close < 9 || r.y > 78;
     if (closest && (closest.state === 'lunge' || close < 2.2)) {
       if (s.moves.juke.unlocked && s.moves.juke.cooldown <= 0) inp.juke = true;
       else if (s.moves.spin.unlocked && s.moves.spin.cooldown <= 0) inp.spin = true;
