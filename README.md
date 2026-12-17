@@ -30,7 +30,9 @@ The stages are written as a table (`DESIGN` in `js/config.js`): name, goal, bloc
 
 ## Play
 
-Open `index.html` in a browser. There is no build step and nothing to install. To host it, serve the folder with any static file server. It needs a browser with WebGL 2.
+Play it at https://travissaylor.github.io/runback/. Every push to `main` redeploys it once the bot check passes.
+
+To run it locally, open `index.html` in a browser. There is no build step and nothing to install. To host it, serve the folder with any static file server. It needs a browser with WebGL 2.
 
 One hand runs and the other does the moves. The layout switches by itself when you press an arrow key or `W`, and you can also pick it on the How to play screen.
 
