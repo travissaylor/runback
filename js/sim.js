@@ -13,9 +13,16 @@
  *                      hasBall, stamina (0..1), exhausted, immune }
  *                    state: 'idle' | 'run' | 'sprint' | 'juke' | 'spin' | 'hurdle' | 'land' | 'tackled' | 'celebrate'
  *                    z is height off the ground (only non-zero during a hurdle)
- *   blockers[]       { id, number, x, y, vx, vy, speed, facing, radius, state, stateTime, escort }
- *                    state: 'run' | 'block' | 'stunned'. escort blockers run ahead of the returner; the
- *                    rest stand in front of the defender they are marking until that defender breaks.
+ *   blockers[]       { id, number, x, y, vx, vy, speed, facing, radius, state, stateTime, block }
+ *                    state: 'run' | 'block' | 'stunned'. They run as a convoy: a formation that stays a few
+ *                    yards in front of the returner and follows the stage's route (see `convoy`).
+ *   convoy           { x, y } the centre the blocker formation is built around
+ *   block            While a blocker and a defender are engaged, both carry the same `block` object:
+ *                    { blockerId, defenderId, t (seconds so far), dur (seconds it will last), progress (0..1),
+ *                      outcome ('pancake' = the blocker wins and puts him on his back, 'shed' = the defender
+ *                      rips free and the blocker stumbles), driveX, driveY (unit vector the blocker is
+ *                      driving the defender along) }. It is null at all other times. The two stay in
+ *                      contact, face each other, and surge and sway together while it lasts.
  *   defenders[]      { id, number, type, x, y, vx, vy, speed, facing, radius, state, stateTime, proneKind, awake }
  *                    type: 'chaser' | 'contain' | 'speedster' | 'heavy' | 'safety'
  *                    state: 'run' | 'blocked' | 'lunge' | 'prone'; proneKind: 'miss' | 'shed' | 'pancake'
@@ -31,7 +38,8 @@
  *   events[]         appended during step(); the caller drains it every frame. Each { type, x, y, ... }
  *                    types: kick, catch {clean}, bounce, scoop, alert {id} (a posted defender breaks on
  *                    the returner), juke {side}, spin, hurdle, land, lunge {id},
- *                    lungeMiss {id}, breakTackle {id}, blockStart, pancake, shed, slip, splash, exhausted,
+ *                    lungeMiss {id}, breakTackle {id}, blockStart {blockerId, defenderId},
+ *                    pancake {id, blockerId}, shed {id, blockerId}, slip {id}, splash, exhausted,
  *                    tackle {id}, oob, muff, touchdown
  * facing is atan2(vy, vx) in world space, so PI/2 points upfield.
  */
@@ -64,7 +72,7 @@
 
     const r = agent('r', W / 2, 6, T.returner.radius);
     r.state = 'idle'; r.action = null; r.actionTime = 0; r.immune = 0;
-    r.stamina = 1; r.exhausted = false; r.hasBall = false; r.zoneType = null;
+    r.stamina = 1; r.exhausted = false; r.restTime = 0; r.hasBall = false; r.zoneType = null;
 
     const s = {
       stageIndex: stageIndex, seed: seed | 0, stage: stage, rand: rand,
@@ -76,6 +84,7 @@
         drift: { x: fin.x - base.x, y: fin.y - base.y }, vx: 0, vy: 0, looseTime: 0,
         landing: { x: base.x, y: base.y, r: T.returner.catchRadius, visible: false }
       },
+      convoy: { x: base.x, y: base.y + T.blocker.lead, startX: base.x, startY: base.y + T.blocker.lead, started: false },
       moves: {},
       stats: { runTime: 0, evades: 0, breaks: 0, pancakes: 0, cleanCatch: false, startY: 0 },
       result: null, events: [], trail: [], tick: 0
@@ -93,7 +102,7 @@
       const d = agent('d' + s.defenders.length, x, y, tp.radius);
       d.type = type; d.tp = tp; d.number = num++; d.laneX = x; d.coverDepth = 3 + rand() * 5;
       d.maxSpeed = T.returner.run * tp.speed * stage.speed * (0.97 + 0.06 * rand());
-      d.lungeCd = 0; d.proneKind = null; d.proneDur = 0; d.facing = -Math.PI / 2;
+      d.lungeCd = 0; d.proneKind = null; d.proneDur = 0; d.facing = -Math.PI / 2; d.block = null;
       d.post = null; d.awake = true; d.alert = C.alert + stage.alert + (rand() * 2 - 1) * C.jitter;
       s.defenders.push(d);
       return d;
@@ -101,7 +110,7 @@
     function addBlocker(x, y) {
       const b = agent('b' + s.blockers.length, x, y, T.blocker.radius);
       b.number = 60 + s.blockers.length; b.target = null; b.engageCd = 0; b.stunDur = 0;
-      b.escort = false; b.mark = null; b.post = null; b.slotX = 0; b.slotY = 0;
+      b.block = null; b.slotX = 0; b.slotY = 0;
       s.blockers.push(b);
       return b;
     }
@@ -112,10 +121,6 @@
         const d = addDefender(man.type, safety ? W / 2 - 1.2 : man.x, safety ? T.kick.fromY + 2.5 : T.kick.fromY - 1 + rand() * 0.6);
         d.post = { x: man.x, y: man.y }; d.awake = false;
         if (safety) s.kickerId = d.id;
-        if (man.blocked) {
-          const b = addBlocker(clamp(man.x + man.side, 2, W - 2), man.y - C.gap);
-          b.mark = d; b.post = { x: b.x, y: b.y };
-        }
       });
     });
     if (!s.kickerId) {
@@ -124,10 +129,12 @@
       s.defenders.forEach(function (d) { if (Math.abs(d.x - W / 2) < Math.abs(best.x - W / 2)) best = d; });
       s.kickerId = best.id;
     }
-    for (let j = 0; j < stage.escorts; j++) {
-      const b = addBlocker(W / 2 + (j - (stage.escorts - 1) / 2) * 3.4, 15);
-      b.escort = true; b.slotX = b.x - W / 2;
-    }
+    // Return team: every blocker starts in formation just upfield of where the kick will land, in view
+    // from the first moment, so the player can see the escort before choosing a line.
+    stage.formation.forEach(function (slot) {
+      const b = addBlocker(clamp(s.convoy.x + slot[0], 1.5, W - 1.5), s.convoy.y + slot[1]);
+      b.slotX = slot[0]; b.slotY = slot[1];
+    });
     s.all = [r].concat(s.blockers, s.defenders);
     return s;
   }
@@ -315,10 +322,14 @@
     let sprinting = false;
     if (inp.sprint && moving && !r.exhausted && r.stamina > 0 && r.action !== 'hurdle') {
       sprinting = true;
+      r.restTime = 0;
       r.stamina -= RT.staminaDrain * dt;
       if (r.stamina <= 0) { r.stamina = 0; r.exhausted = true; emit(s, 'exhausted', r); }
     } else {
-      r.stamina = Math.min(1, r.stamina + RT.staminaRegen * dt);
+      r.restTime += dt;
+      if (r.restTime >= RT.regenDelay) {
+        r.stamina = Math.min(1, r.stamina + RT.staminaRegen * (s.stage.secondWind ? RT.secondWind : 1) * dt);
+      }
       if (r.exhausted && r.stamina >= RT.staminaRecover) r.exhausted = false;
     }
 
@@ -382,7 +393,7 @@
     d.stateTime += dt;
     if (d.lungeCd > 0) d.lungeCd -= dt;
 
-    if (d.state === 'blocked') { integrate(d, dt); return; }
+    if (d.state === 'blocked') { integrate(d, dt); if (d.block) d.facing = d.block.face + Math.PI; return; }
     if (d.state === 'prone') {
       approachVel(d, 0, 0, 28, dt);
       integrate(d, dt);
@@ -451,7 +462,8 @@
     } else {
       go = false;
     }
-    const accel = tp.accel * zone.traction * st.traction;
+    // Tacklers keep their feet on a bad surface a little better than the ball carrier does.
+    const accel = tp.accel * zone.traction * (0.4 + 0.6 * st.traction);
     if (go) steerTo(d, tx, ty, maxSp, accel, dt); else approachVel(d, 0, 0, accel, dt);
     integrate(d, dt);
     if (!d.awake && d.speed <= 0.6 && s.phase !== 'ready') d.facing = Math.atan2(r.y - d.y, r.x - d.x);
@@ -459,105 +471,121 @@
 
   // ---------------------------------------------------------------- blockers
 
-  function anchorOf(s) { return s.phase === 'run' ? s.returner : s.ball.landing; }
+  // Move the convoy's centre: it stays `lead` yards in front of the returner, never comes back, and
+  // eases from where the kick landed onto the stage's route.
+  function updateConvoy(s, dt) {
+    const c = s.convoy, B = T.blocker, r = s.returner;
+    if (s.phase !== 'run') {
+      c.x = s.ball.landing.x; c.y = s.ball.landing.y + B.lead;
+      return;
+    }
+    if (!c.started) { c.started = true; c.startX = c.x; c.startY = c.y; }
+    c.y = Math.max(c.y, Math.min(r.y + B.lead, c.y + B.speed * dt));
+    c.x = lerp(c.startX, RB.routeX(s.stage.route, c.y), ease(clamp((c.y - c.startY) / 14, 0, 1)));
+  }
 
+  // Free blockers pick up the nearest tackler who has broken and come within reach.
   function assignBlocks(s) {
-    const a = anchorOf(s), threats = [], free = [];
-    const marked = {};
+    const r = s.returner, B = T.blocker, taken = {}, pairs = [];
     s.blockers.forEach(function (b) {
-      if (b.mark) marked[b.mark.id] = true;
-      else if (b.state === 'run') { b.target = null; free.push(b); }
+      const d = b.target;
+      if (!d) return;
+      if (b.state !== 'run' || d.state !== 'run' || Math.hypot(d.x - b.x, d.y - b.y) > B.keep || (s.phase === 'run' && d.y < r.y - 4)) b.target = null;
+      else taken[d.id] = true;
     });
-    s.defenders.forEach(function (d) {
-      if (d.state !== 'run' || !d.awake || marked[d.id] || d.y < a.y - 4) return;
-      const dist = Math.hypot(d.x - a.x, d.y - a.y);
-      if (dist < 32) threats.push({ d: d, dist: dist });
-    });
-    threats.sort(function (p, q) { return p.dist - q.dist; });
-    threats.forEach(function (t) {
-      let best = null, bd = 18;
-      free.forEach(function (b) {
-        if (b.target) return;
-        const dd = Math.hypot(b.x - t.d.x, b.y - t.d.y);
-        if (dd < bd) { bd = dd; best = b; }
+    s.blockers.forEach(function (b) {
+      if (b.state !== 'run' || b.target || b.engageCd > 0) return;
+      s.defenders.forEach(function (d) {
+        if (d.state !== 'run' || !d.awake || taken[d.id] || (s.phase === 'run' && d.y < r.y - 3)) return;
+        const dist = Math.hypot(d.x - b.x, d.y - b.y);
+        if (dist <= B.reach) pairs.push({ b: b, d: d, dist: dist });
       });
-      if (best) best.target = t.d;
+    });
+    pairs.sort(function (p, q) { return p.dist - q.dist; });
+    pairs.forEach(function (p) {
+      if (p.b.target || taken[p.d.id]) return;
+      p.b.target = p.d; taken[p.d.id] = true;
     });
   }
 
   function startBlock(s, b, d) {
-    const st = s.stage, a = anchorOf(s);
-    if (d.type === 'speedster' && s.rand() < 0.35) {
-      b.state = 'stunned'; b.stateTime = 0; b.stunDur = 0.7; b.engageCd = 1.5; b.target = null;
-      emit(s, 'slip', b);
+    const st = s.stage, a = s.phase === 'run' ? s.returner : s.ball.landing;
+    b.target = null;
+    if (d.type === 'speedster' && s.rand() < 0.3) {
+      b.state = 'stunned'; b.stateTime = 0; b.stunDur = 0.7; b.engageCd = 1.5;
+      emit(s, 'slip', b, { id: b.id });
       return;
     }
+    // The blocker drives his man away from the ball carrier.
     let dx = d.x - a.x, dy = d.y - a.y;
     const dl = Math.hypot(dx, dy) || 1;
     dx /= dl; dy /= dl;
+    const bl = {
+      blockerId: b.id, defenderId: d.id, t: 0, progress: 0,
+      dur: lerp(2.2, 4.2, s.rand()) * st.blockScale * (d.type === 'heavy' ? 0.5 : 1),
+      outcome: s.rand() < st.pancake * (d.type === 'heavy' ? 0.3 : 1) ? 'pancake' : 'shed',
+      driveX: dx, driveY: dy, phase: s.rand() * 6.28, face: Math.atan2(d.y - b.y, d.x - b.x), b: b, d: d
+    };
     b.state = 'block'; b.stateTime = 0; d.state = 'blocked'; d.stateTime = 0;
-    b.vx = d.vx = dx * 0.9; b.vy = d.vy = dy * 0.9;
-    b.facing = Math.atan2(d.y - b.y, d.x - b.x); d.facing = b.facing + Math.PI;
-    s.blocks.push({ b: b, d: d, t: 0, dur: lerp(2.2, 4.2, s.rand()) * st.blockScale * (d.type === 'heavy' ? 0.5 : 1) });
-    emit(s, 'blockStart', { x: (b.x + d.x) / 2, y: (b.y + d.y) / 2 });
+    b.block = d.block = bl;
+    s.blocks.push(bl);
+    emit(s, 'blockStart', { x: (b.x + d.x) / 2, y: (b.y + d.y) / 2 }, { blockerId: b.id, defenderId: d.id });
   }
 
   function updateBlocks(s, dt) {
     for (let i = s.blocks.length - 1; i >= 0; i--) {
       const bl = s.blocks[i], b = bl.b, d = bl.d;
-      bl.t += dt;
+      bl.t += dt; bl.progress = Math.min(1, bl.t / bl.dur);
+      // Locked up: the pair surges along the drive line and sways across it, and the finish shows early.
+      const left = bl.dur - bl.t;
+      let surge = 0.45 + 0.55 * Math.sin(bl.t * 5.2 + bl.phase), sway = 0.6 * Math.sin(bl.t * 3.1 + bl.phase * 2);
+      if (left < 0.4) { if (bl.outcome === 'pancake') surge = 2.4; else { surge = -0.5; sway *= 2.5; } }
+      b.vx = d.vx = bl.driveX * surge - bl.driveY * sway;
+      b.vy = d.vy = bl.driveY * surge + bl.driveX * sway;
+      bl.face = Math.atan2(d.y - b.y, d.x - b.x);
       if (bl.t < bl.dur || !live(s)) continue;
       s.blocks.splice(i, 1);
-      if (s.rand() < s.stage.pancake * (d.type === 'heavy' ? 0.3 : 1)) {
+      b.block = d.block = null;
+      if (bl.outcome === 'pancake') {
         d.state = 'prone'; d.stateTime = 0; d.proneKind = 'pancake'; d.proneDur = 2.6;
-        b.state = 'run'; b.stateTime = 0;
+        b.state = 'run'; b.stateTime = 0; b.engageCd = 0.6;
         s.stats.pancakes++;
-        emit(s, 'pancake', d);
+        emit(s, 'pancake', d, { id: d.id, blockerId: b.id });
       } else {
         d.state = 'run'; d.stateTime = 0; d.lungeCd = 0.5;
         b.state = 'stunned'; b.stateTime = 0; b.stunDur = 1.4; b.engageCd = 1.4;
-        emit(s, 'shed', d);
+        emit(s, 'shed', d, { id: d.id, blockerId: b.id });
       }
     }
   }
 
   function updateBlocker(s, b, dt) {
-    const r = s.returner, B = T.blocker;
+    const B = T.blocker;
     b.stateTime += dt;
     if (b.engageCd > 0) b.engageCd -= dt;
-    if (b.state === 'block') { integrate(b, dt); return; }
+    if (b.state === 'block') { integrate(b, dt); if (b.block) b.facing = b.block.face; return; }
     if (b.state === 'stunned') {
       approachVel(b, 0, 0, 20, dt);
       integrate(b, dt);
       if (b.stateTime >= b.stunDur) { b.state = 'run'; b.stateTime = 0; }
       return;
     }
-    const zone = zoneAt(s, b.x, b.y), accel = (b.escort ? B.escortAccel : B.accel) * zone.traction * s.stage.traction;
-    // A posted blocker keeps his mark until that man is dealt with or the play has gone by. After
-    // that he trails the returner like any other free blocker.
-    if (b.mark && (b.mark.state !== 'run' || (s.phase === 'run' && r.y > b.y + 5))) {
-      b.mark = null; b.slotX = clamp(b.x - r.x, -9, 9); b.slotY = -3;
-    }
-    const tgt = b.mark ? (b.mark.awake ? b.mark : null) : b.target && b.target.state === 'run' ? b.target : null;
+    const zone = zoneAt(s, b.x, b.y), accel = B.accel * zone.traction * s.stage.traction;
+    const tgt = b.target && b.target.state === 'run' ? b.target : null;
     if (!live(s) || s.phase === 'ready') {
       approachVel(b, 0, 0, accel, dt);
-    } else if (b.mark && !tgt) {
-      steerTo(b, b.post.x, b.post.y, B.speed * 0.5, accel, dt);
-      if (b.speed <= 0.6) b.facing = Math.atan2(b.mark.y - b.y, b.mark.x - b.x);
     } else {
       let tx, ty;
       if (tgt) {
-        const a = anchorOf(s);
+        // Get between the tackler and the ball.
+        const a = s.phase === 'run' ? s.returner : s.ball.landing;
         const dx = a.x - tgt.x, dy = a.y - tgt.y, dl = Math.hypot(dx, dy) || 1;
         tx = tgt.x + tgt.vx * 0.2 + dx / dl * 0.7;
         ty = tgt.y + tgt.vy * 0.2 + dy / dl * 0.7;
-      } else if (s.phase === 'run') {
-        // Escorts hold a spot a few yards in front of the returner; everyone else trails the play.
-        tx = r.x + b.slotX + (b.escort ? r.vx * 0.3 : 0); ty = r.y + (b.escort ? B.lead : 5) + b.slotY;
       } else {
-        tx = s.ball.landing.x + b.slotX; ty = s.ball.landing.y + B.lead + 2 + b.slotY;
+        tx = s.convoy.x + b.slotX; ty = s.convoy.y + b.slotY;
       }
-      steerTo(b, clamp(tx, 1, W - 1), ty, (b.escort ? B.escortSpeed : B.speed) * zone.speed, accel, dt);
+      steerTo(b, clamp(tx, 1, W - 1), ty, B.speed * zone.speed, accel, dt);
       if (b.engageCd <= 0) {
         for (let i = 0; i < s.defenders.length; i++) {
           const d = s.defenders[i];
@@ -569,6 +597,7 @@
       }
     }
     integrate(b, dt);
+    if (!tgt && b.speed <= 0.6 && s.phase === 'kick') b.facing = Math.PI / 2;
   }
 
   // ---------------------------------------------------------------- contact
@@ -660,7 +689,8 @@
     s.time += dt; s.phaseTime += dt;
     updateBall(s, dt);
     updateReturner(s, input || {}, dt);
-    if (s.tick % 24 === 0 && live(s) && s.phase !== 'ready') assignBlocks(s);
+    updateConvoy(s, dt);
+    if (s.tick % 12 === 0 && live(s) && s.phase !== 'ready') assignBlocks(s);
     updateBlocks(s, dt);
     for (let i = 0; i < s.defenders.length; i++) updateDefender(s, s.defenders[i], dt);
     for (let i = 0; i < s.blockers.length; i++) updateBlocker(s, s.blockers[i], dt);
@@ -694,10 +724,14 @@
       if (dist < 30) threats.push(d);
     }
     const sp = Math.max(r.speed, 7), cur = Math.atan2(r.vx, r.vy);
+    // While blockers are still running ahead, lean toward their lane and save the sprint.
+    let ahead = 0;
+    for (let i = 0; i < s.blockers.length; i++) if (s.blockers[i].state === 'run' && s.blockers[i].y > r.y) ahead++;
+    const lane = s.convoy.x, escort = ahead ? 0.35 : 0;
     let best = 0, bestCost = Infinity;
     for (let k = -6; k <= 6; k++) {
       const th = k * 0.2, hx = Math.sin(th), hy = Math.cos(th);
-      let cost = -hy * 9 + Math.abs(th - (r.speed > 2 ? cur : 0)) * 0.8;
+      let cost = -hy * 9 + Math.abs(th - (r.speed > 2 ? cur : 0)) * 0.8 + Math.abs(r.x + hx * sp - lane) * escort;
       for (let t = 0.25; t <= 1.5; t += 0.25) {
         const px = r.x + hx * sp * t, py = r.y + hy * sp * t;
         const edge = Math.min(px, W - px);
@@ -713,7 +747,7 @@
     inp.mx = Math.sin(best); inp.my = Math.cos(best);
     if (r.x < 4) inp.mx = Math.max(inp.mx, 0.5);
     if (r.x > W - 4) inp.mx = Math.min(inp.mx, -0.5);
-    inp.sprint = close < 9 || r.y > 78;
+    inp.sprint = close < (ahead ? 5 : 8) || (!ahead && r.y > 80);
     if (closest && (closest.state === 'lunge' || close < 2.2)) {
       if (s.moves.juke.unlocked && s.moves.juke.cooldown <= 0) inp.juke = true;
       else if (s.moves.spin.unlocked && s.moves.spin.cooldown <= 0) inp.spin = true;

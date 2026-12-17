@@ -16,7 +16,7 @@
   const BOT = /[#&]bot(?:=(\d+))?/.exec(location.hash);
 
   function loadSave() {
-    const base = { unlocked: 0, stars: [], best: 0, muted: false };
+    const base = { unlocked: 0, stars: [], best: 0, muted: false, scheme: 'wasd' };
     try {
       const raw = JSON.parse(localStorage.getItem(SAVE_KEY) || '{}');
       if (raw && typeof raw === 'object') {
@@ -24,6 +24,7 @@
         base.stars = Array.isArray(raw.stars) ? raw.stars.map(function (n) { return n | 0; }) : [];
         base.best = raw.best | 0;
         base.muted = !!raw.muted;
+        if (raw.scheme === 'arrows') base.scheme = 'arrows';
       }
     } catch (e) { /* storage unavailable or corrupt: start fresh */ }
     return base;
@@ -58,17 +59,32 @@
   function buildStageList() {
     const list = $('stage-list');
     list.textContent = '';
-    RB.TEAMS.forEach(function (team, tier) {
-      const group = document.createElement('div');
-      group.className = 'stage-group';
+    function el(tag, cls, text) {
+      const node = document.createElement(tag);
+      if (cls) node.className = cls;
+      if (text) node.textContent = text;
+      return node;
+    }
+    RB.CHAPTERS.forEach(function (ch, tier) {
+      const team = RB.TEAMS[tier], open = tier * 5 <= save.unlocked;
+      let cleared = 0;
+      for (let n = 0; n < 5; n++) if (save.stars[tier * 5 + n]) cleared++;
+      const group = el('div', 'stage-group' + (open ? '' : ' locked') + (cleared === 5 ? ' complete' : ''));
+      group.dataset.chapter = String(tier + 1);
       group.style.setProperty('--team-primary', team.primary);
       group.style.setProperty('--team-secondary', team.secondary);
-      const head = document.createElement('h3');
-      head.textContent = team.name;
-      const venue = document.createElement('span');
-      venue.className = 'venue';
-      venue.textContent = team.venue;
-      head.appendChild(venue);
+      const head = el('div', 'chapter-head');
+      const unlock = el('span', 'chapter-unlock' + (open ? ' got' : ''));
+      unlock.dataset.unlock = ch.unlock;
+      unlock.append(el('span', 'unlock-label', open ? 'Unlocked' : 'Unlocks'), el('strong', 'unlock-name', ch.unlockName));
+      head.append(
+        el('span', 'chapter-num', 'Chapter ' + (tier + 1)),
+        el('h3', 'chapter-name', ch.name),
+        el('span', 'venue', 'vs ' + team.name + ' at ' + team.venue),
+        unlock,
+        el('p', 'chapter-about', ch.about),
+        el('span', 'chapter-progress', open ? cleared + ' of 5 cleared' : 'Clear chapter ' + tier + ' to open')
+      );
       const row = document.createElement('div');
       row.className = 'stage-row';
       for (let n = 0; n < 5; n++) {
@@ -79,7 +95,7 @@
         btn.disabled = locked;
         btn.dataset.stage = String(i);
         btn.dataset.weather = st.weather;
-        btn.setAttribute('aria-label', 'Stage ' + st.number + (locked ? ', locked' : ''));
+        btn.setAttribute('aria-label', 'Stage ' + st.number + ', ' + st.name + (locked ? ', locked' : ''));
         const num = document.createElement('span');
         num.className = 'stage-num';
         num.textContent = String(st.number);
@@ -89,7 +105,7 @@
         const stars = document.createElement('span');
         stars.className = 'stage-stars';
         stars.textContent = locked ? 'Locked' : starText(save.stars[i] || 0);
-        btn.append(num, wx, stars);
+        btn.append(num, el('span', 'stage-name', st.name), wx, stars);
         btn.addEventListener('click', function () { RB.Audio.ui(); startRun(i); });
         row.appendChild(btn);
       }
@@ -110,7 +126,9 @@
 
   function startRun(stage) {
     RB.Audio.unlock();
-    run = { stage: stage, attempt: 0, possessions: T.startPossessions, score: 0, salt: Math.floor(Math.random() * 5000) };
+    // The last chapter's perk is a fifth possession.
+    const perk = RB.CHAPTERS[RB.STAGES[stage].chapter].unlock === 'possession';
+    run = { stage: stage, attempt: 0, possessions: perk ? T.maxPossessions : T.startPossessions, score: 0, salt: Math.floor(Math.random() * 5000) };
     startPlay();
   }
 
@@ -127,7 +145,10 @@
       btn.classList.toggle('locked', !mv.unlocked);
       btn.disabled = !mv.unlocked;
     });
-    showBanner('Stage ' + st.number + ': ' + st.title, st.hint || st.team.venue, 2.6);
+    const ch = RB.CHAPTERS[st.chapter], opener = st.index % 5 === 0 && run.attempt === 0;
+    showBanner(
+      opener ? 'Chapter ' + (st.chapter + 1) + ': ' + ch.name : 'Stage ' + st.number + ': ' + st.name,
+      opener ? 'New: ' + ch.unlockName + '. ' + st.hint : st.hint, opener ? 4.2 : 3.2);
     updateHud(true);
   }
 
@@ -216,8 +237,10 @@
         run.possessions++;
         sub += ' Bonus possession earned.';
       }
-      const unlockedMove = Object.keys(T.moves).filter(function (m) { return T.moves[m].unlock === run.stage + 1; })[0];
-      if (unlockedMove) sub += ' New move unlocked: ' + unlockedMove + '.';
+      if (!last && (run.stage + 1) % 5 === 0) {
+        const next = RB.CHAPTERS[st.chapter + 1];
+        sub += ' Chapter ' + (st.chapter + 2) + ' opens: ' + next.name + '. New: ' + next.unlockName + '.';
+      }
       nextLabel = last ? 'Play again' : 'Next stage';
       resultAction = last ? function () { startRun(0); } : function () { run.stage++; run.attempt = 0; startPlay(); };
     } else {
@@ -335,6 +358,17 @@
     persist();
   }
 
+  // Which hand runs. The HUD shows the keys for the layout in use, and CSS can mirror itself on
+  // body[data-scheme].
+  function showScheme(name, labels) {
+    document.body.dataset.scheme = name;
+    document.querySelectorAll('[data-key]').forEach(function (kbd) { kbd.textContent = labels[kbd.dataset.key] || kbd.textContent; });
+    document.querySelectorAll('[data-scheme-set]').forEach(function (btn) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.schemeSet === name));
+    });
+    if (save.scheme !== name) { save.scheme = name; persist(); }
+  }
+
   function onKey(e) {
     if (e.code === 'KeyM') { toggleMute(); return true; }
     if (e.code === 'Escape' || e.code === 'KeyP') {
@@ -354,7 +388,16 @@
     RB.Render.init(canvas);
     RB.Render.resize();
     window.addEventListener('resize', function () { RB.Render.resize(); });
-    RB.Input.init({ onKey: onKey, isPlaying: function () { return mode === 'play'; }, onBlur: function () { if (mode === 'play') setMode('paused'); } });
+    RB.Input.init({
+      onKey: onKey, onScheme: showScheme,
+      isPlaying: function () { return mode === 'play'; },
+      onBlur: function () { if (mode === 'play') setMode('paused'); }
+    });
+    RB.Input.setScheme(save.scheme);
+    showScheme(RB.Input.scheme, RB.Input.labels());
+    document.querySelectorAll('[data-scheme-set]').forEach(function (btn) {
+      btn.addEventListener('click', function () { RB.Audio.ui(); RB.Input.setScheme(btn.dataset.schemeSet); });
+    });
     RB.Audio.setMuted(save.muted);
     $('btn-mute').setAttribute('aria-pressed', String(save.muted));
     $('btn-mute').classList.toggle('off', save.muted);

@@ -1,5 +1,9 @@
 /* Runback: keyboard and touch input.
- * Move: WASD or arrows. Sprint: Shift or Space (hold). Juke: J or Z. Spin: K or X. Hurdle: L or C.
+ * Two keyboard layouts, so one hand runs and the other does the moves:
+ *   'wasd'    left hand runs on W A S D, right hand has J juke, K spin, L hurdle
+ *   'arrows'  right hand runs on the arrow keys, left hand has A juke, S spin, D hurdle
+ * Sprint is Space or Shift (hold) in both, under a thumb or little finger of either hand.
+ * The layout follows the player: pressing an arrow key selects 'arrows', pressing W selects 'wasd'.
  * Touch: drag anywhere on the left half for a stick; the HUD move buttons and #touch-sprint do the rest.
  */
 (function (RB) {
@@ -9,8 +13,20 @@
   const queued = { juke: 0, spin: 0, hurdle: 0 };
   const stick = { active: false, id: null, ox: 0, oy: 0, x: 0, y: 0 };
   let touchSprint = false;
-  const MOVE_KEYS = { KeyJ: 'juke', KeyZ: 'juke', KeyK: 'spin', KeyX: 'spin', KeyL: 'hurdle', KeyC: 'hurdle' };
-  const HELD = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'KeyW', 'KeyA', 'KeyS', 'KeyD', 'ShiftLeft', 'ShiftRight', 'Space'];
+  const SCHEMES = {
+    wasd: {
+      held: ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ShiftLeft', 'ShiftRight', 'Space'],
+      moves: { KeyJ: 'juke', KeyK: 'spin', KeyL: 'hurdle' },
+      labels: { juke: 'J', spin: 'K', hurdle: 'L', sprint: 'Space' }
+    },
+    arrows: {
+      held: ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'ShiftLeft', 'ShiftRight', 'Space'],
+      moves: { KeyA: 'juke', KeyS: 'spin', KeyD: 'hurdle' },
+      labels: { juke: 'A', spin: 'S', hurdle: 'D', sprint: 'Space' }
+    }
+  };
+  const ARROWS = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
+  let scheme = 'wasd', onScheme = null;
   const STICK_RANGE = 46;
 
   function init(opts) {
@@ -20,12 +36,16 @@
     window.addEventListener('keydown', function (e) {
       // Outside a play, leave Space, Enter and the arrows to the focused menu button.
       const playing = !opts.isPlaying || opts.isPlaying();
-      if (e.repeat) { if (playing && HELD.indexOf(e.code) >= 0) e.preventDefault(); return; }
+      if (e.repeat) { if (playing && SCHEMES[scheme].held.indexOf(e.code) >= 0) e.preventDefault(); return; }
       if (opts.onKey && opts.onKey(e)) { e.preventDefault(); return; }
       if (!playing) return;
-      if (HELD.indexOf(e.code) >= 0) { keys.add(e.code); e.preventDefault(); }
-      else if (MOVE_KEYS[e.code]) queue(MOVE_KEYS[e.code]);
+      if (ARROWS.indexOf(e.code) >= 0) setScheme('arrows');
+      else if (e.code === 'KeyW') setScheme('wasd');
+      const sc = SCHEMES[scheme];
+      if (sc.held.indexOf(e.code) >= 0) { keys.add(e.code); e.preventDefault(); }
+      else if (sc.moves[e.code]) queue(sc.moves[e.code]);
     });
+    onScheme = opts.onScheme || null;
     window.addEventListener('keyup', function (e) { keys.delete(e.code); });
     window.addEventListener('blur', function () { keys.clear(); release(); if (opts.onBlur) opts.onBlur(); });
 
@@ -74,6 +94,13 @@
     document.addEventListener('contextmenu', function (e) { if (document.body.classList.contains('is-touch')) e.preventDefault(); });
   }
 
+  function setScheme(next) {
+    if (!SCHEMES[next] || next === scheme) return;
+    scheme = next;
+    keys.clear();
+    if (onScheme) onScheme(next, SCHEMES[next].labels);
+  }
+
   function queue(move) { if (move in queued) queued[move] = 0.2; }
   function consume(move) { if (move in queued) queued[move] = 0; }
   function tick(dt) { for (const k in queued) if (queued[k] > 0) queued[k] -= dt; }
@@ -93,5 +120,9 @@
     };
   }
 
-  RB.Input = { init: init, read: read, tick: tick, consume: consume, clear: clear };
+  RB.Input = {
+    init: init, read: read, tick: tick, consume: consume, clear: clear, setScheme: setScheme,
+    get scheme() { return scheme; },
+    labels: function (name) { return SCHEMES[name || scheme].labels; }
+  };
 })(globalThis.RB = globalThis.RB || {});
