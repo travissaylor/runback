@@ -305,6 +305,7 @@
   }
 
   function onEvent(e,s) {
+    if(e.type==='slip' && poses[e.id]) poses[e.id].missedAt=clock;
     if (s.attract) return;
     const x=e.x, y=e.y;
     switch (e.type) {
@@ -731,15 +732,136 @@
   let poses,alerts;
   const skins=['#8d4c30','#c28458','#703927','#edaa7f','#a9623e'].map(rgb);
   const visor=rgb('#102036'), metal=rgb('#b4cbd2'),sole=rgb('#273851');
-  function athlete(a,s,dt) {
+  const bulkOf=a=>a.type==='heavy'?1.21:a.type==='speedster' ? .92:1.06;
+  const between=(a,b,t)=>add(a,sub(b,a),t);
+  const angleTo=(a,b)=>Math.atan2(sin(b-a),cos(b-a));
+
+  function torsoAxes(ff,rr,tilt,roll,twist) {
+    const up=unit(add(add([0,0,cos(tilt)],ff,sin(tilt)),rr,roll));
+    const front=unit(cross(up,add(rr,ff,twist)));
+    return {up,front,right:cross(front,up)};
+  }
+
+  // Solve both pad frames first, including when a partner is just off camera.
+  // Their spacing comes from shoulder depth and lean, not collision radii.
+  function blockFrames(s) {
+    const frames=Object.create(null);
+    for(const b of s.blockers) {
+      const bl=b.block;
+      if(!bl) {
+        const d=b.target;
+        if(d && d.state==='run') {
+          const range=hypot(d.x-b.x,d.y-b.y)-b.radius-d.radius;
+          const ready=smooth((2.5-range)/2);
+          if(ready) {
+            const heading=Math.atan2(d.y-b.y,d.x-b.x);
+            frames[b.id]={ready,heading};
+            frames[d.id]={ready,heading:heading+PI};
+          }
+        }
+        continue;
+      }
+      const d=s.defenders.find(a=>a.id===bl.defenderId);
+      const {t,dur,progress,driveX,driveY}=bl;
+      const face=Math.atan2(d.y-b.y,d.x-b.x), f=[cos(face),sin(face),0], r=[f[1],-f[0],0];
+      const vx=(b.vx+d.vx)/2, vy=(b.vy+d.vy)/2;
+      const load=smooth(t/.12);
+      // Absorb the change in velocity at the start of the finish.
+      const strength=load*smooth(Math.abs(dur-t-.4)/.09);
+      const drive=clamp((vx*driveX+vy*driveY)*strength,-1,1);
+      const lateral=clamp((vx*r[0]+vy*r[1])*strength,-1,1);
+      const left=dur*(1-progress), finish=sat(1-left/.4);
+      const win=bl.outcome==='pancake';
+      const push=win?smooth(finish/.55):0, fall=win?smooth((finish-.25)/.75):0;
+      const shed=win?0:smooth(finish), release=win?smooth((finish-.18)/.31):smooth((finish-.18)/.56);
+      // Pick a shoulder to attack. A swim over the pad and a counter inside
+      // it share the same pulse, then give way to the final rip or drive.
+      const side=(b.number+d.number)%2?1:-1;
+      const swim=sin(PI*sat(((t+.47)%1.04-.12)/.44))**2*smooth((t-.24)/.18)*smooth(left/.4);
+      const hit=sin(PI*sat(t/.19))**2*(motion.matches ? .45:1);
+      const gap=.77+.14*(bulkOf(d)-1)-.074*hit-.032*drive+.06*push;
+      const mid=[(b.x+d.x)*.5,(b.y+d.y)*.5,0];
+      const sway=.065*lateral+.03*side*swim;
+      for(const a of [b,d]) {
+        const away=a===d, sign=away?-1:1;
+        const phase=t*(away?2.38:2.75)+(away ? .27:0)+.21*push;
+        const step=sin(TAU*phase), weight=.032*step;
+        const twist=(.064*lateral+.05*step+side*(away ? .21:.1)*swim)*(1-fall)+side*shed*(away ? .52:-.32);
+        const roll=(.07*lateral-.05*step)*sign*(1-fall)+side*shed*(away?-.26:.24);
+        const tilt=away?mix(.36-.11*hit-.055*drive+.25*shed,-1.53,fall):
+          .66+.05*drive+.085*hit-.34*push+.55*fall+.29*shed;
+        const height=away ? .78-.12*hit-.08*shed:.696-.093*hit+.14*push-.17*fall-.06*shed;
+        const z=mix(height+.021*cos(2*TAU*phase),.24,away?fall:0);
+        // Feet can advance under the blocker as he extends. On a shed
+        // separate the hips across the line before the shoulders pass.
+        const back=gap*.5+.601*sin(tilt);
+        const offset=away?mix(back,.64,fall):back-.45*fall;
+        const hip=add(add([mid[0],mid[1],z],f,sign*(-offset+.27*shed)),r,
+          sway+weight*sign+side*sign*(.05+.43*shed));
+        const heading=face+(away?PI:0)+side*shed*(away ? .34:-.22);
+        const ff=[cos(heading),sin(heading),0], rr=[ff[1],-ff[0],0];
+        const {up,front,right}=torsoAxes(ff,rr,tilt,roll,twist);
+        frames[a.id]={heading,hip,up,right,front,shoulder:add(hip,up,.601),bulk:bulkOf(a),
+          hit,phase,swim,side,release,fall,shed,tilt,roll,twist,away};
+      }
+      frames[b.id].other=frames[d.id];
+      frames[d.id].other=frames[b.id];
+    }
+    return frames;
+  }
+
+  // Hold each planted cleat in world space. Recover just above the turf
+  // and lead the next contact by half a stance at the pair's velocity.
+  function chop(a,pose,rig,side,rr,ff) {
+    const key=side>0?'rightFoot':'leftFoot';
+    const cycle=rig.phase+(side>0 ? .5:0);
+    const step=Math.floor(cycle), flight=sat((cycle-step-.56)/.44);
+    const lead=(.09+.15*(1-flight))*smooth(a.block.t/.08);
+    const foot=add(add([rig.hip[0]+lead*a.vx,rig.hip[1]+lead*a.vy,.113],
+      rr,side*(.315*rig.bulk+.065*rig.fall)),ff,side*.118-(rig.away ? .015:.035)+.24*rig.fall);
+    let plant=pose[key];
+    if(!plant || plant.step!==step || plant.block!==a.block) {
+      plant=pose[key]={step,block:a.block,point:plant?.block===a.block?plant.next:foot};
+    }
+    plant.next=foot;
+    const ankle=between(plant.point,foot,smooth(flight));
+    ankle[2]+=(.105+.18*rig.fall)*sin(PI*flight);
+    return ankle;
+  }
+
+  // The blocker punches between the numbers and the pad edge. The defender
+  // caps the outside of each pad. Offset the glove centre by its radius.
+  function blockArm(rig,side,joint,hand,elbow,amount) {
+    const {away,other,swim,release,hit}=rig;
+    const active=side===(away?-rig.side:rig.side);
+    const sweep=active?swim:0;
+    const x=away ? .36+.09*sweep:.13-.045*sweep;
+    const y=away ? .18-.13*sweep:.199*other.bulk+.079;
+    const z=away ? .156+.235*sweep:-.112-.068*sweep-.032*hit;
+    let target=add(add(add(other.shoulder,other.right,-side*x*other.bulk),other.front,y),other.up,z);
+    // Peel away before the pad goes out of reach.
+    const arm=sub(target,joint), length=hypot(...arm);
+    if(length>.71) target=add(joint,arm,.71/length);
+    hand=between(hand,target,amount*(1-release));
+    // Two equal links. Project the elbow pole into the plane normal to
+    // the shoulder-to-glove axis. Low inside elbows oppose wide high ones.
+    const axis=sub(hand,joint);
+    const pole=add([0,0,away?-.46+1.24*sweep:-1],rig.right,side*(away?1:.24));
+    const bend=unit(cross(axis,cross(pole,axis)));
+    const mid=between(joint,hand,.5);
+    const solved=add(mid,bend,Math.sqrt(Math.max(.001,.355**2-hypot(...axis)**2/4)));
+    return [hand,between(elbow,solved,amount*(1-release))];
+  }
+
+  function athlete(a,s,dt,frame) {
     const hero=a===s.returner, away=!!a.type, state=a.state, t=a.stateTime;
     const {round,limb,rod}=meshes;
-    const bulk=a.type==='heavy'?1.21:a.type==='speedster' ? .92:hero?1:1.06;
+    const bulk=hero?1:bulkOf(a);
     const top=away?kits.away:kits.home, trim=away?kits.trim:yellow;
     const pants=away?white:yellow, skin=skins[(a.number||7)%skins.length];
     const helmet=away?(s.stage.team.id==='rattlers'?white:trim):yellow;
     const accent=away?white:yellow;
-    const block=state==='blocked'||state==='block';
+    const block=!!a.block;
     const dive=state==='lunge',prone=state==='prone';
     const tackle=s.result?.tacklerId===a.id, down=state==='tackled';
     const stun=state==='stunned',win=state==='celebrate';
@@ -751,35 +873,53 @@
     const pose=poses[a.id]??={phase:(a.number||0)*.31,heading:a.facing,bend:0,v:a.speed,carry:a.x<W/2?-1:1};
     const blend=1-Math.exp(-dt*18);
     const ease=(key,val)=>pose[key]=mix(pose[key]??val,val,blend);
+    const ready=block?(pose.ready||0)*(1-smooth(a.block.t/.12)):ease('ready',frame?.ready||0);
+    const impact=block?smooth(a.block.t/.075):0;
+    const pancake=prone && a.proneKind==='pancake';
+    if(block) {
+      pose.lastBlock=frame;
+      pose.exitTime=clock;
+      pose.offset=sub(frame.hip,[a.x,a.y,0]);
+    }
+    const exit=block?0:1-smooth((clock-(pose.exitTime??-1))/.24);
+    const rig=block?frame:exit?pose.lastBlock:null;
+    const exert=impact+exit;
+    const stumble=stun?smooth((a.stunDur-t)/.32):0;
+    const miss=stun?sin(PI*sat((clock-(pose.missedAt??-1))/.4)):0;
+    const stagger=stumble*smooth(t/.085)*(1-smooth(t/.85));
     const face=tackle?Math.atan2(s.returner.y-a.y,s.returner.x-a.x):
-      catchPose?Math.PI/2:a.facing;
-    const delta=Math.atan2(sin(face-pose.heading),cos(face-pose.heading));
+      catchPose?Math.PI/2:pancake||stun?pose.heading:
+      frame?.ready?a.facing+angleTo(a.facing,frame.heading)*ready:a.facing;
+    const delta=angleTo(pose.heading,face);
     pose.heading+=delta*blend;
+    if(block) pose.heading+=angleTo(pose.heading,rig.heading)*impact;
     const heading=pose.heading+spin;
     const rr=[sin(heading),-cos(heading),0], ff=[cos(heading),sin(heading),0];
-    const exert=ease('force',+block), reach=ease('reach',+catchPose), score=ease('win',+win);
-    const run=ease('run',sat(a.speed/4)*(block||prone||dive||down||tackle?0:1));
+    const reach=ease('reach',+catchPose), score=ease('win',+win);
+    const run=ease('run',sat(a.speed/4)*(block||prone||dive||down||tackle||stun?0:1));
     const pace=sat(a.speed/RB.TUNE.returner.sprint);
     const lean=ease('acc',clamp((a.speed-pose.v)*.12,-.13,.16));
     pose.v=mix(pose.v,a.speed,1-Math.exp(-dt*6));
     const turn=ease('bend',-clamp(delta*.85,-.42,.42)*run);
     const sidestep=(a.jukeSide||0)*juke;
-    const wobble=stun?sin(14*t)*.29:0;
-    const brace=ease('stun',+stun);
+    const wobble=stagger*sin(13*t)*.24;
+    const brace=ease('stun',stumble);
     const rise=prone?smooth(((a.proneDur??RB.TUNE.defenders[a.type].prone)-t)/.42):1;
-    const flat=tackle||down?mix(tackle && a.proneKind==='tackle'?1:0,1,smooth(s.phaseTime/.37)):
-      prone?(a.proneKind==='miss'?1:smooth(t/.22))*rise:dive?smooth(t/.23):0;
-    const back=prone && a.proneKind==='pancake'?-1:1;
-    const sprawl=prone&&!tackle?smooth((t-.02)/.2)*rise:0;
+    const fall=away && rig?rig.fall:0;
+    const flat=pancake?rise:fall || (tackle||down?mix(tackle && a.proneKind==='tackle'?1:0,1,smooth(s.phaseTime/.37)):
+      prone?(a.proneKind==='miss'?1:smooth(t/.22))*rise:dive?smooth(t/.23):0);
+    const back=pancake||fall?-1:1;
+    const sprawl=pancake?rise:fall || (prone&&!tackle?smooth((t-.02)/.2)*rise:0);
     const diveHeight=dive ? .52*sin(PI*sat(t/RB.TUNE.lunge.dur)):0;
     const stride=1.55+2.66*pace;
-    pose.phase=(pose.phase+dt*(block?2.65:a.speed/stride))%1;
+    pose.phase=(pose.phase+dt*(stun?2.35: a.speed/stride))%1;
     const cycle=TAU*pose.phase;
     const idle=motion.matches?0:sin(clock*3+(a.number||7));
     const sway=.037*idle*(1-run)+.028*sin(cycle)*run;
-    const hipZ=mix(.851+.083*run-.043*run*cos(cycle*2)-.075*exert-.16*land-.1*juke+.055*score,
+    const hipZ=mix(.851+.083*run-.043*run*cos(cycle*2)-(away ? .10:.17)*ready-.12*brace-.16*land-.1*juke+.055*score,
       .24,flat)+diveHeight+(a.z||0);
-    const hip=[a.x+rr[0]*sway,a.y+rr[1]*sway,hipZ];
+    let hip=[a.x+rr[0]*sway,a.y+rr[1]*sway,hipZ];
+    if(rig) hip=between(hip,block?rig.hip:add([a.x,a.y,0],pose.offset),exert);
     if(tackle) {
       // The sim decelerates the two bodies independently after the whistle.
       // Keep the tackler's arms in contact as they settle to the turf.
@@ -787,19 +927,29 @@
       hip[1]=mix(hip[1],s.returner.y-ff[1]*1.13,flat);
       hip[2]+=.11*flat;
     }
-    const tilt=mix(.21+.19*pace+lean+.31*exert+.25*land-.27*score-.42*brace-.14*reach,
+    let tilt=mix(.21+.19*pace+lean+(away?-.07:.14)*ready+.25*land-.27*score+.44*brace+.27*stagger-.14*reach,
       back*1.53,flat);
-    const up=unit(add(add([0,0,cos(tilt)],ff,sin(tilt)),rr,(turn+wobble+.36*sidestep)*(1-flat)));
-    const twist=.22*sin(cycle-.8)*run*(1-flat);
-    const front=unit(cross(up,add(rr,ff,twist))), right=cross(front,up);
+    let roll=(turn+wobble+.36*sidestep)*(1-flat);
+    let twist=.22*sin(cycle-.8)*run*(1-flat)+.22*stagger*sin(10*t);
+    if(rig) {
+      tilt=mix(tilt,rig.tilt,exert);
+      roll=mix(roll,rig.roll,exert);
+      twist=mix(twist,rig.twist,exert);
+    }
+    const {up,front,right}=impact===1?rig:torsoAxes(ff,rr,tilt,roll,twist);
     const at=(p,x,y,z)=>add(add(add(p,right,x),front,y),up,z);
     const shoulder=at(hip,0,0,.601);
-    const head=at(shoulder,0,.061,.285);
+    // Lift the chin independently of the back. Keep the whole cage on
+    // this frame, including the backward rock on first contact.
+    const nod=rig?mix(-.25*ready,(1-fall)*(.09-tilt-.23*rig.hit),exert):-.25*ready;
+    const crown=add(add([0,0,0],up,cos(nod)),front,sin(nod)), look=cross(crown,right);
+    const head=add(add(shoulder,look,.061),crown,.285);
+    const helmetAt=(x,y,z)=>add(add(add(head,right,x),look,y),crown,z);
     const locked=exert>.4 || flat>.25;
     // Soft ambient contact plus a directional shadow for each large mass.
     const shadow=(p,r)=>disc(p[0]+p[2]*.33,p[1]-p[2]*.24,r,r*.81,navy,-3);
     shadow(shoulder,.65*bulk); shadow(head,.39); shadow(hip,.56);
-    disc(a.x,a.y,.59,.47,navy,a.z>.1?-3:-2);
+    disc(hip[0],hip[1],.59,.47,navy,a.z>.1?-3:-2);
     if(hero) {
       disc(a.x,a.y,.84,.84,navy,-4,.014);
       disc(a.x,a.y,.795,.795,a.immune>0?aqua:yellow,-4,.017);
@@ -822,18 +972,21 @@
       const lift=sin(PI*flight)*(.38+.23*pace+.22*cos(PI*flight));
       const drive=sin(phase*TAU);
       const wide=side*(.14*bulk+.155*(1-run)+.09*juke);
-      let fy=mix(side*.13,strideY,run)+exert*drive*.18;
-      let fz=.106+lift*run+.11*exert*Math.max(0,drive);
+      let fy=mix(side*.13,strideY,run)+stagger*(.16+drive*.23);
+      let fz=.106+lift*run+.19*stagger*Math.max(0,drive);
       let fx=wide+(1-run)*pace*.24*drive-.24*sidestep;
       if(jump) {
         fy=mix(fy,side>0 ? .8:-.69,jump);
         fz=mix(fz,side>0 ? .68:.85,jump)+a.z;
       }
       let ankle=add(add([a.x,a.y,fz],ff,fy),rr,fx);
+      if(block) ankle=between(ankle,chop(a,pose,rig,side,rr,ff),impact);
+      if(exit) ankle=between(ankle,add([a.x,a.y,0],pose['ankle'+side]),exit);
+      if(block) pose['ankle'+side]=sub(ankle,[a.x,a.y,0]);
       ankle=add(ankle,sub(at(legHip,side*(.073+.22*sprawl),-.08-.19*diveHeight,-.93+.082*sprawl),ankle),flat);
-      // Two equal leg links, solving the knee in its forward bend plane.
+      // Open the knees over the cleats when the hips sink into a wide base.
       const leg=sub(ankle,legHip),len=hypot(...leg);
-      const bendDir=unit(cross(rr,leg));
+      const bendDir=unit(cross(add(rr,ff,-side*.32*exert*(1-flat)),leg));
       const knee=add(add(legHip,leg,.5),bendDir,Math.sqrt(Math.max(.001,.48**2-len*len*.25)));
       bar(limb,legHip,knee,pants,.144*bulk,.074);
       put(round,knee,pants,.107*bulk,.117*bulk,.115);
@@ -857,8 +1010,9 @@
         elbow=add(elbow,sub(at(joint,side*ex,ey,ez),elbow),amount);
         hand=add(hand,sub(at(joint,side*hx,hy,hz),hand),amount);
       }
-      aim(exert,.105,.24,-.19,-.107,.56,-.048);
-      aim(brace,.23,-.08,-.19,.44,-.16,-.34);
+      aim(ready,.069,.14,-.32,-.106,.4,-.16);
+      aim(brace,.28,.02,-.2,.49,.09+.2*side*sin(11*t),-.29);
+      aim(miss,.14,.27,.2,.07,.49,.49);
       aim(reach,.04,.27,.08,-.18,.43,.37);
       aim(tuck,.123,-.194,-.317,.058,.155,-.185);
       aim(flat*(1-tuck),.09,.045,.31,.07,.04,.63);
@@ -866,6 +1020,15 @@
       aim(ease('push'+side,prone?1-rise:0),.17,.18,-.13,.06,.29,-.44);
       if(tackle) aim(flat,.11,.03,.24,-.105,.16,.46);
       aim(score,.12,.02,.31,.18,.08,.68);
+      if(rig) {
+        const finish=exert*rig.release;
+        if(rig.shed) {
+          if(!away) aim(finish,.25,-.04,-.19,.46,-.26,-.37);
+          else if(side===-rig.side) aim(finish,.31,.16,.08,.21,.46,.26);
+          else aim(finish,.16,-.24,-.22,.22,-.01,-.49);
+        } else if(!away) aim(finish,.09,.28,-.15,-.04,.62,-.11);
+        [hand,elbow]=blockArm(rig,side,joint,hand,elbow,exert);
+      }
       put(round,joint,top,.166*bulk,.21*bulk,.163,right,front,up);
       bar(limb,joint,elbow,skin,.103*bulk,.046);
       const cuff=add(joint,sub(elbow,joint),.54);
@@ -881,14 +1044,14 @@
       }
     }
     // Open cage, dark visor, crown stripe and ear pads.
-    put(meshes.helmet,head,helmet,.171,.199,.183,right,front,up,3);
-    put(round,at(head,0,.127,-.041),visor,.153,.101,.102,right,front,up,1);
+    put(meshes.helmet,head,helmet,.171,.199,.183,right,look,crown,3);
+    put(round,helmetAt(0,.127,-.041),visor,.153,.101,.102,right,look,crown,1);
     for(const side of [-1,1]) {
-      put(round,at(head,.136*side,.043,-.056),helmet,.046,.09,.102,right,front,up);
-      bar(rod,at(head,.15*side,.06,-.06),at(head,.117*side,.24,-.103),metal,.013);
-      bar(rod,at(head,.117*side,.24,-.103),at(head,.104*side,.215,-.163),metal,.012);
+      put(round,helmetAt(.136*side,.043,-.056),helmet,.046,.09,.102,right,look,crown);
+      bar(rod,helmetAt(.15*side,.06,-.06),helmetAt(.117*side,.24,-.103),metal,.013);
+      bar(rod,helmetAt(.117*side,.24,-.103),helmetAt(.104*side,.215,-.163),metal,.012);
     }
-    for(const z of [-.104,-.16]) bar(rod,at(head,-.12,.232,z),at(head,.12,.232,z),metal,.012);
+    for(const z of [-.104,-.16]) bar(rod,helmetAt(-.12,.232,z),helmetAt(.12,.232,z),metal,.012);
     if(away&&!locked) {
       const [x,y,k]=screen(...head), size=clamp(k*.59,11,22), v=y-.24*k-size*.54;
       const pulse=(alerts[a.id]||0)-clock;
@@ -1009,11 +1172,12 @@
       effects(s,dt,true);
     }
     kick(b);
+    const frames=blockFrames(s);
     for(const list of [s.defenders,s.blockers,[r]]) for(const a of list) {
       if(a.y>cy+RB.VIEW.ahead || a.y<cy-RB.VIEW.behind-4) continue;
       const [x,,k]=screen(a.x,a.y);
       if(x < -3*k || x>w+3*k) continue;
-      athlete(a,s,dt);
+      athlete(a,s,dt,frames[a.id]);
     }
     gl.depthMask(false);
     gl.enable(gl.BLEND);
